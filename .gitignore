@@ -1,0 +1,7 @@
+.venv/
+pycache/
+*.pyc
+logs/
+datasets/raw_data/
+*.pt
+*.pth
