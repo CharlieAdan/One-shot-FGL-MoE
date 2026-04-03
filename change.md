@@ -57,3 +57,6 @@ model.zero_grad(set_to_none=True)
 没变
 loss  1.4812
 acc  0.4647
+
+
+
