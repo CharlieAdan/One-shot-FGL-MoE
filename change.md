@@ -60,3 +60,79 @@ acc  0.4647
 
 
 
+## 修改三
+加了数据集扰动的构建方式
+
+
+### 问题
+要考虑fairness在训练过程中的损失设计
+
+
+四、但现在还不能说得太满
+
+虽然比之前强很多，但我建议你不要把 Case A 说成“已经完全证明了 proposal 的机制主张”。原因有三点。
+
+1）它评估的是 proxy，不是严格的因果识别
+
+现在评的是：
+
+routing signature 和 oracle mixture 的相关性
+dominant label 对齐
+cluster purity
+
+这些都很有用，但它们本质上还是 proxy evidence，不是严格证明“某个 expert 就是某个 latent mechanism”。
+
+2）expert slot 和 mechanism slot 的对齐是后验匹配出来的
+
+因为用了匈牙利匹配去最大化绝对 Pearson 相关性，所以这个评估是在问：
+
+“能不能找到一个对齐，使得它们看起来最像”
+
+这很合理，但也意味着：
+
+expert 语义不是天然固定的；
+结果带有后验最优对齐色彩。
+
+所以更准确地说，它证明的是：
+模型学到的 expert/routing 结构与 oracle mechanism 存在显著可对齐性，而不是严格一一可解释。
+
+3）还没有完成“不是参数量导致”的控制实验
+
+你的 proposal 里还有一句很重要：
+
+proposal 的优势来自恢复潜在异质结构机制，而不是简单增加参数量。
+
+但目前 Case A 代码里我还没看到这种明确的对照：
+
+同参数量但无 router / 无 matching / 无 private expert 的 baseline
+或者 expert 数量增加但不做机制恢复设计的对照
+
+所以 Case A 已经能支持“机制恢复在发生”，但还不够支撑：
+“性能提升主要由机制恢复导致，而不是模型更大导致。”
+
+二、这次为什么会变好
+
+从 metadata 里看，Case A 的构造已经明显改善了：
+
+case_mechanism_alpha = 0.2
+case_a_mix_sharpen = 0.6
+case_a_min_dominance = 0.55
+case_a_balance_dominant = 1
+case_a_balance_strength = 0.5
+
+而且 dominant mechanism 分布现在更均衡：
+
+community: 3
+boundary: 3
+heterophily: 2
+feature: 2
+
+这比之前那种 heterophily 一家独大要合理得多。
+这正是为什么：
+
+expert slot 不再全塌到同一个机制
+routing 对齐准确率明显提升
+signed correlation 变成正的
+
+所以你的直觉是对的：
+Case A 数据构造一旦更尖、更均衡，机制恢复评估就会更可信。

@@ -59,10 +59,13 @@ class TaskFlow:
             if clients_data is not None:
                 print("Case dataset interface detected: " + self.args.dataset)
                 print("Case data directory: " + case_info["case_dir"])
+                self.args.case_eval_dir = case_info["case_dir"]
                 return self._build_from_client_shards(clients_data)
             print(
                 "Case dataset interface kept but no shards found, fallback to standard dataset loader."
             )
+
+        self.args.case_eval_dir = None
 
         return self._build_from_global_dataset()
 

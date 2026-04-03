@@ -1,14 +1,19 @@
 import copy
+import json
+import os
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from algorithm.Base import BaseClient, BaseServer
+from utils.case_eval import CaseAEvaluator
+
 
 # 安全取参数快照
 def _clone_state_dict(module):
     return {k: v.detach().cpu().clone() for k, v in module.state_dict().items()}
+
 
 # 加权平均状态字典  用于聚合专家状态和路由器状态  以权重的形式输入多个状态字典  输出一个加权平均后的状态
 def _weighted_average_state_dict(state_items):
@@ -34,6 +39,27 @@ def _cosine_similarity(a, b, eps=1e-8):
     denom = (a.norm(p=2) * b.norm(p=2)).clamp_min(eps)
     return float(torch.dot(a, b) / denom)
 
+
+def _to_jsonable(obj):
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu().tolist()
+    if isinstance(obj, (int, float, str, bool)) or obj is None:
+        return obj
+    if isinstance(obj, dict):
+        return {str(k): _to_jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_jsonable(v) for v in obj]
+    if hasattr(obj, "tolist"):
+        return obj.tolist()
+    return str(obj)
+
+
+def _dump_json(path, payload):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(_to_jsonable(payload), f, ensure_ascii=False, indent=2)
+
+
 # GHOST算法的核心组件  包括轻量级专家  专家路由器  全局专家库  以及GHOSTServer和GHOSTClient的实现
 # 这里是一个轻量专家模块
 class LightweightExpert(nn.Module):
@@ -51,6 +77,7 @@ class LightweightExpert(nn.Module):
         h = F.relu(self.down(h))
         return self.up(h) + self.bias
 
+
 # 根据输入特征 输出每个专家的选择概率
 # router 学的是“这个样本该交给哪些专家” prior 是从服务器专家库学到的全局偏好； temperature 越小，选择越“硬”。
 class ExpertRouter(nn.Module):
@@ -65,6 +92,7 @@ class ExpertRouter(nn.Module):
         probs = F.softmax(logits, dim=-1)
         return probs
 
+
 # 全局专家库  用于聚合和存储从客户端上传的专家知识  包括专家原型 专家状态和路由器偏好
 # 这里一个问题是它是将样本多、全局置信度高的客户端的路由权重更大
 class GlobalExpertBank:
@@ -74,6 +102,7 @@ class GlobalExpertBank:
         self.prototypes = None
         self.expert_states = []
         self.routing_prior = None
+        self.cluster_member_meta = []
 
     def _pack_payload(self):
         if self.prototypes is None or len(self.expert_states) == 0:
@@ -91,6 +120,7 @@ class GlobalExpertBank:
 
     def build(self, uploads):
         if len(uploads) == 0:
+            self.cluster_member_meta = []
             return
 
         expert_items = []
@@ -118,11 +148,13 @@ class GlobalExpertBank:
                         "weight": max(weight, 1e-6),
                         "prototype": protos[expert_idx],
                         "state": exp_states[expert_idx],
+                        "client_id": int(upload.get("client_id", -1)),
+                        "expert_idx": int(expert_idx),
                     }
                 )
 
         clusters = []
-#这里会用原型相似度去聚合专家
+        # 这里会用原型相似度去聚合专家
         for item in expert_items:
             best_id = -1
             best_sim = -1.0
@@ -138,6 +170,12 @@ class GlobalExpertBank:
                         "total_weight": item["weight"],
                         "prototype": item["prototype"].clone(),
                         "state_items": [(item["weight"], item["state"])],
+                        "members": [
+                            {
+                                "client_id": int(item["client_id"]),
+                                "expert_idx": int(item["expert_idx"]),
+                            }
+                        ],
                     }
                 )
                 continue
@@ -150,17 +188,25 @@ class GlobalExpertBank:
             ) / max(new_w, 1e-8)
             cluster["state_items"].append((item["weight"], item["state"]))
             cluster["total_weight"] = new_w
-#只保留权重最高的前几个
+            cluster["members"].append(
+                {
+                    "client_id": int(item["client_id"]),
+                    "expert_idx": int(item["expert_idx"]),
+                }
+            )
+        # 只保留权重最高的前几个
         clusters.sort(key=lambda x: x["total_weight"], reverse=True)
         clusters = clusters[: self.max_bank_size]
 
         if len(clusters) == 0:
+            self.cluster_member_meta = []
             return
-#生成全局专家模型
+        # 生成全局专家模型
         self.prototypes = torch.stack([c["prototype"].cpu() for c in clusters], dim=0)
         self.expert_states = [
             _weighted_average_state_dict(c["state_items"]) for c in clusters
         ]
+        self.cluster_member_meta = [copy.deepcopy(c["members"]) for c in clusters]
 
         if len(routing_items) > 0:
             self.routing_prior = _weighted_average_state_dict(
@@ -185,27 +231,54 @@ class GHOSTServer(BaseServer):
         self.bank = GlobalExpertBank(
             match_tau=args.expert_match_tau, max_bank_size=args.global_bank_size
         )
+        self.case_a_evaluator = None
+        case_eval_dir = getattr(args, "case_eval_dir", None)
+        trace_base = case_eval_dir if case_eval_dir is not None else args.logs_dir
+        self.matrix_trace_dir = os.path.join(trace_base, "matrix_trace_json")
+        self.trace_round = 0
+        self._client_after_receive_cache = {}
+        if case_eval_dir is not None:
+            evaluator = CaseAEvaluator(case_eval_dir, logger=logger)
+            if evaluator.is_ready():
+                self.case_a_evaluator = evaluator
 
     def communicate(self):
         payload = self.bank.export_payload()
+        self._client_after_receive_cache = {}
         for cid in self.sampled_clients:
             for client_param, server_param in zip(
                 self.clients[cid].model.parameters(), self.model.parameters()
             ):
                 client_param.data.copy_(server_param.data)
             self.clients[cid].load_global_bank(payload)
+            self._client_after_receive_cache[cid] = self.clients[
+                cid
+            ].export_runtime_matrices(use_prior=True)
 
     def aggregate(self):
+        self.trace_round += 1
         print("---------------------------")
         print("knowledge package integration...")
         self.logger.write_separator()
         self.logger.write_message("knowledge package integration...")
 
         uploads = []
+        local_stage = []
         encoder_state_items = []
         for cid in self.sampled_clients:
             package = self.clients[cid].export_knowledge_package()
+            package["client_id"] = int(cid)
             uploads.append(package)
+
+            local_stage.append(
+                {
+                    "client_id": int(cid),
+                    "routing_signature": package["routing_signature"],
+                    "expert_prototypes": package["expert_prototypes"],
+                    "expert_confidence": package["expert_confidence"],
+                    "global_confidence": package["global_confidence"],
+                }
+            )
 
             weight = float(package["num_samples"]) * float(package["global_confidence"])
             encoder_state_items.append((max(weight, 1e-6), package["encoder_state"]))
@@ -220,6 +293,87 @@ class GHOSTServer(BaseServer):
         )
         print("global expert bank size : " + str(num_bank_experts))
         self.logger.write_global_expert_bank_size(num_bank_experts)
+
+        after_receive_stage = []
+        for cid in self.sampled_clients:
+            if cid in self._client_after_receive_cache:
+                after_receive_stage.append(
+                    {
+                        "client_id": int(cid),
+                        "snapshot": self._client_after_receive_cache[cid],
+                    }
+                )
+
+        server_stage = {
+            "global_expert_bank_size": int(num_bank_experts),
+            "bank_prototypes": (
+                None if self.bank.prototypes is None else self.bank.prototypes
+            ),
+            "routing_prior": (
+                None if self.bank.routing_prior is None else self.bank.routing_prior
+            ),
+            "cluster_member_meta": self.bank.cluster_member_meta,
+        }
+
+        if self.case_a_evaluator is not None:
+            metrics = self.case_a_evaluator.evaluate_and_export(uploads, self.bank)
+            if metrics is not None:
+                server_stage["case_a_eval"] = metrics.get("case_matrices", {})
+                print(
+                    "case_a_eval aligned_abs_pearson : "
+                    + format(metrics["aligned_abs_pearson"], ".4f")
+                )
+                print(
+                    "case_a_eval aligned_signed_pearson : "
+                    + format(metrics["aligned_signed_pearson"], ".4f")
+                )
+                print(
+                    "case_a_eval positive_pair_ratio : "
+                    + format(metrics["positive_pair_ratio"], ".4f")
+                )
+                print(
+                    "case_a_eval routing_aligned_acc : "
+                    + format(metrics["routing_aligned_acc"], ".4f")
+                )
+                print(
+                    "case_a_eval cluster_purity : "
+                    + format(metrics["cluster_purity"], ".4f")
+                )
+                print(
+                    "case_a_eval cluster_matching_acc : "
+                    + format(metrics["cluster_matching_acc"], ".4f")
+                )
+
+        round_tag = f"round_{self.trace_round:03d}"
+        _dump_json(
+            os.path.join(self.matrix_trace_dir, f"client_local_{round_tag}.json"),
+            {
+                "stage": "client_local_after_train",
+                "round": self.trace_round,
+                "clients": local_stage,
+            },
+        )
+        _dump_json(
+            os.path.join(self.matrix_trace_dir, f"server_{round_tag}.json"),
+            {
+                "stage": "server_after_aggregate",
+                "round": self.trace_round,
+                "server": server_stage,
+            },
+        )
+        _dump_json(
+            os.path.join(
+                self.matrix_trace_dir, f"client_after_receive_{round_tag}.json"
+            ),
+            {
+                "stage": "client_after_receive_before_local_train",
+                "round": self.trace_round,
+                "clients": after_receive_stage,
+            },
+        )
+        self.logger.write_message(
+            "case_a_eval matrix_trace_dir : " + self.matrix_trace_dir
+        )
 
     def global_evaluate(self):
         client_losses = []
@@ -319,7 +473,8 @@ class GHOSTClient(BaseClient):
             ) * probs + self.routing_prior_mix * self.routing_prior.unsqueeze(0)
             probs = probs / probs.sum(dim=1, keepdim=True).clamp_min(1e-8)
         return probs
-#对所有共享专家做embedding的预测  根据路由权重加权求和得到共享专家的输出  再和私有专家的输出按权重融合得到最终的logits
+
+    # 对所有共享专家做embedding的预测  根据路由权重加权求和得到共享专家的输出  再和私有专家的输出按权重融合得到最终的logits
     def _moe_logits(self, emb, probs):
         expert_logits = [expert(emb) for expert in self.shared_experts]
         expert_logits = torch.stack(expert_logits, dim=1)
@@ -333,7 +488,7 @@ class GHOSTClient(BaseClient):
     def train(self):
         # 1) Shared encoder update (keeps compatibility with original backbone optimization)
         base_loss = super(GHOSTClient, self).train()
-        #backbone的训练逻辑沿用原始框架
+        # backbone的训练逻辑沿用原始框架
 
         # 2) MoE experts/router update
         self.model.eval()
@@ -384,7 +539,7 @@ class GHOSTClient(BaseClient):
             emb, _ = self.model(self.data)
             mask = self._get_mask(split="train")
             probs = self._route(emb, use_prior=False)
-#计算本地专家原型  路由签名  专家置信度和全局置信度  这些都是上传到服务器专家库的知识包内容
+            # 计算本地专家原型  路由签名  专家置信度和全局置信度  这些都是上传到服务器专家库的知识包内容
             protos = self._compute_expert_prototypes(emb, probs, mask).cpu()
             routing_signature = probs[mask].mean(dim=0).cpu()
 
@@ -409,6 +564,22 @@ class GHOSTClient(BaseClient):
             "routing_signature": routing_signature,
             "expert_confidence": exp_confidence,
             "global_confidence": global_confidence,
+        }
+
+    def export_runtime_matrices(self, use_prior=True):
+        self.model.eval()
+        with torch.no_grad():
+            emb, _ = self.model(self.data)
+            mask = self._get_mask(split="train")
+            probs = self._route(emb, use_prior=use_prior)
+            protos = self._compute_expert_prototypes(emb, probs, mask)
+            routing_signature = probs[mask].mean(dim=0)
+
+        return {
+            "routing_signature": routing_signature,
+            "expert_prototypes": protos,
+            "routing_prior": self.routing_prior,
+            "use_prior": bool(use_prior),
         }
 
     def _load_blended_state(self, module, global_state):
