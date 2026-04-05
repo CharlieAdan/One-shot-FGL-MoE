@@ -48,6 +48,12 @@ class TaskFlow:
 
         case_loader = CaseDatasetLoader(self.args)
         if case_loader.is_case_dataset():
+            if bool(getattr(self.args, "case_build_force", False)) and bool(
+                getattr(self.args, "auto_build_case_data", False)
+            ):
+                print("case_build_force enabled. Rebuilding case dataset...")
+                CaseDatasetBuilder(self.args).build_if_needed()
+
             clients_data, case_info = case_loader.load()
             if clients_data is None and bool(
                 getattr(self.args, "auto_build_case_data", False)

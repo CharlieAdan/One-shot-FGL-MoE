@@ -2,6 +2,7 @@ import copy
 import json
 import os
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -412,11 +413,30 @@ class GHOSTClient(BaseClient):
         self.num_classes = args.num_classes
         self.num_shared_experts = args.num_shared_experts
         self.private_weight = args.private_residual_weight
-        self.router_temperature = args.router_temperature
+        self.router_temperature_init = float(args.router_temperature)
+        self.router_temperature_final = float(
+            getattr(args, "router_temperature_final", args.router_temperature)
+        )
+        self.router_temperature_schedule = str(
+            getattr(args, "router_temperature_schedule", "linear")
+        ).lower()
+        self.router_topk = int(max(0, getattr(args, "router_topk", 0)))
         self.routing_prior_mix = args.routing_prior_mix
         self.bank_blend = args.bank_blend
-        self.router_entropy_weight = args.router_entropy_weight
-        self.router_balance_weight = args.router_balance_weight
+        self.router_entropy_weight_base = float(args.router_entropy_weight)
+        self.router_entropy_weight_late = float(
+            getattr(args, "router_entropy_weight_late", args.router_entropy_weight)
+        )
+        self.router_balance_weight_base = float(args.router_balance_weight)
+        self.router_balance_weight_late = float(
+            getattr(args, "router_balance_weight_late", args.router_balance_weight)
+        )
+        self.router_schedule_warmup_ratio = float(
+            np.clip(getattr(args, "router_schedule_warmup_ratio", 0.5), 0.0, 1.0)
+        )
+        self.private_gate_enabled = int(getattr(args, "private_gate_enabled", 1)) == 1
+        self.local_step = 0
+        self.total_local_steps = max(1, int(args.num_rounds) * int(args.T_L))
 
         hidden_dim = self._infer_hidden_dim()
         rank = min(args.expert_rank, hidden_dim)
@@ -432,6 +452,10 @@ class GHOSTClient(BaseClient):
         self.private_expert = LightweightExpert(
             hidden_dim, self.num_classes, rank=rank, dropout=args.expert_dropout
         ).to(self.device)
+        if self.private_gate_enabled:
+            self.private_gate = nn.Linear(hidden_dim, 1).to(self.device)
+        else:
+            self.private_gate = None
         self.router = ExpertRouter(hidden_dim, self.num_shared_experts).to(self.device)
 
         expert_params = (
@@ -439,6 +463,8 @@ class GHOSTClient(BaseClient):
             + list(self.private_expert.parameters())
             + list(self.router.parameters())
         )
+        if self.private_gate is not None:
+            expert_params += list(self.private_gate.parameters())
         self.expert_optimizer = torch.optim.Adam(
             expert_params, lr=args.learning_rate, weight_decay=args.weight_decay
         )
@@ -462,16 +488,67 @@ class GHOSTClient(BaseClient):
                 return mask
         return torch.ones(len(self.data.y), dtype=torch.bool, device=self.data.y.device)
 
-    def _route(self, emb, use_prior=True):
+    def _schedule_progress(self):
+        if self.total_local_steps <= 1:
+            return 1.0
+        return float(
+            np.clip(self.local_step / float(self.total_local_steps - 1), 0.0, 1.0)
+        )
+
+    def _current_temperature(self):
+        init_t = float(max(1e-4, self.router_temperature_init))
+        final_t = float(max(1e-4, self.router_temperature_final))
+        mode = self.router_temperature_schedule
+        p = self._schedule_progress()
+
+        if mode == "none":
+            return init_t
+        if mode == "exp":
+            ratio = final_t / max(init_t, 1e-8)
+            return float(init_t * (ratio**p))
+        return float(init_t + (final_t - init_t) * p)
+
+    def _current_regularization_weights(self):
+        warmup = float(self.router_schedule_warmup_ratio)
+        p = self._schedule_progress()
+
+        if p <= warmup:
+            alpha = p / max(warmup, 1e-8)
+            ent_w = self.router_entropy_weight_base * (0.5 + 0.5 * alpha)
+            bal_w = self.router_balance_weight_base * (0.5 + 0.5 * alpha)
+            return float(ent_w), float(bal_w)
+
+        beta = (p - warmup) / max(1.0 - warmup, 1e-8)
+        ent_w = (
+            self.router_entropy_weight_base
+            + (self.router_entropy_weight_late - self.router_entropy_weight_base) * beta
+        )
+        bal_w = (
+            self.router_balance_weight_base
+            + (self.router_balance_weight_late - self.router_balance_weight_base) * beta
+        )
+        return float(ent_w), float(bal_w)
+
+    def _route(self, emb, use_prior=True, temperature=None):
         prior = None
         if use_prior:
             prior = self.routing_prior
-        probs = self.router(emb, prior=prior, temperature=self.router_temperature)
+        router_temp = (
+            self._current_temperature() if temperature is None else temperature
+        )
+        probs = self.router(emb, prior=prior, temperature=router_temp)
         if use_prior:
             probs = (
                 1.0 - self.routing_prior_mix
             ) * probs + self.routing_prior_mix * self.routing_prior.unsqueeze(0)
             probs = probs / probs.sum(dim=1, keepdim=True).clamp_min(1e-8)
+
+        topk = min(int(self.router_topk), self.num_shared_experts)
+        if topk > 0 and topk < self.num_shared_experts:
+            top_vals, top_idx = torch.topk(probs, k=topk, dim=1)
+            masked = torch.zeros_like(probs)
+            masked.scatter_(1, top_idx, top_vals)
+            probs = masked / masked.sum(dim=1, keepdim=True).clamp_min(1e-8)
         return probs
 
     # 对所有共享专家做embedding的预测  根据路由权重加权求和得到共享专家的输出  再和私有专家的输出按权重融合得到最终的logits
@@ -480,9 +557,13 @@ class GHOSTClient(BaseClient):
         expert_logits = torch.stack(expert_logits, dim=1)
         shared_logits = (probs.unsqueeze(-1) * expert_logits).sum(dim=1)
         private_logits = self.private_expert(emb)
-        logits = (
-            1.0 - self.private_weight
-        ) * shared_logits + self.private_weight * private_logits
+        if self.private_gate is not None:
+            gate = torch.sigmoid(self.private_gate(emb))
+            logits = (1.0 - gate) * shared_logits + gate * private_logits
+        else:
+            logits = (
+                1.0 - self.private_weight
+            ) * shared_logits + self.private_weight * private_logits
         return logits, expert_logits
 
     def train(self):
@@ -512,14 +593,12 @@ class GHOSTClient(BaseClient):
         expert_load = probs[train_mask].mean(dim=0)
         target = torch.ones_like(expert_load) / self.num_shared_experts
         balance = ((expert_load - target) ** 2).sum()
+        ent_weight, bal_weight = self._current_regularization_weights()
 
-        loss_moe = (
-            loss_cls
-            + self.router_entropy_weight * entropy
-            + self.router_balance_weight * balance
-        )
+        loss_moe = loss_cls + ent_weight * entropy + bal_weight * balance
         loss_moe.backward()
         self.expert_optimizer.step()
+        self.local_step += 1
 
         return float(base_loss + loss_moe.item())
 
@@ -579,6 +658,8 @@ class GHOSTClient(BaseClient):
             "routing_signature": routing_signature,
             "expert_prototypes": protos,
             "routing_prior": self.routing_prior,
+            "router_temperature": float(self._current_temperature()),
+            "router_topk": int(self.router_topk),
             "use_prior": bool(use_prior),
         }
 
