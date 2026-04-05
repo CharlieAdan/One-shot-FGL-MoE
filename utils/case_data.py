@@ -724,6 +724,28 @@ class CaseDatasetBuilder:
                 soft_ratio = [float(v) for v in local_soft_mean.tolist()]
                 dominant_by_nodes = mechanism_names[int(np.argmax(local_soft_mean))]
 
+            recalc_scores = self._calc_case_a_node_scores(clients_data[cid])
+            recalc_mat = np.stack(
+                [
+                    recalc_scores["community"],
+                    recalc_scores["boundary"],
+                    recalc_scores["heterophily"],
+                    recalc_scores["feature_score"],
+                ],
+                axis=1,
+            )
+            recalc_mat = np.clip(recalc_mat, 0.0, None)
+            recalc_mat = recalc_mat / np.maximum(
+                recalc_mat.sum(axis=1, keepdims=True), 1e-8
+            )
+            recalc_ratio = [float(v) for v in recalc_mat.mean(axis=0).tolist()]
+            clients_data[cid].node_soft_matrix_recalc = torch.tensor(
+                recalc_mat, dtype=torch.float32
+            )
+            clients_data[cid].node_soft_target_recalc = torch.tensor(
+                recalc_ratio, dtype=torch.float32
+            )
+
             client_summary.append(
                 {
                     "client_id": int(cid),
@@ -738,6 +760,12 @@ class CaseDatasetBuilder:
                         mechanism_names[1]: soft_ratio[1],
                         mechanism_names[2]: soft_ratio[2],
                         mechanism_names[3]: soft_ratio[3],
+                    },
+                    "node_soft_ratio_subgraph_recalc": {
+                        mechanism_names[0]: recalc_ratio[0],
+                        mechanism_names[1]: recalc_ratio[1],
+                        mechanism_names[2]: recalc_ratio[2],
+                        mechanism_names[3]: recalc_ratio[3],
                     },
                 }
             )

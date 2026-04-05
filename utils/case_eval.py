@@ -30,6 +30,52 @@ def _dominant_label(matrix):
     return np.argmax(matrix, axis=1).astype(np.int64)
 
 
+def _aligned_pair_significance(routing_signature, reference_mixture, aligned_pairs):
+    if aligned_pairs is None or aligned_pairs.size == 0:
+        return {
+            "corr_threshold": 0.3,
+            "pvalue_threshold": 0.05,
+            "significant_pair_count": 0,
+            "significant_pair_rate": 0.0,
+            "mean_pvalue": 1.0,
+            "max_pvalue": 1.0,
+            "mean_abs_corr": 0.0,
+        }
+
+    pvals = []
+    abs_corrs = []
+    for e, m in aligned_pairs.tolist():
+        x = np.asarray(routing_signature[:, int(e)], dtype=np.float64)
+        y = np.asarray(reference_mixture[:, int(m)], dtype=np.float64)
+        if x.size == 0 or y.size == 0 or np.allclose(x, x[0]) or np.allclose(y, y[0]):
+            pvals.append(1.0)
+            abs_corrs.append(0.0)
+            continue
+        corr, pval = pearsonr(x, y)
+        if corr is None or not np.isfinite(corr):
+            corr = 0.0
+        if pval is None or not np.isfinite(pval):
+            pval = 1.0
+        pvals.append(float(pval))
+        abs_corrs.append(float(abs(corr)))
+
+    pvals = np.asarray(pvals, dtype=np.float64)
+    abs_corrs = np.asarray(abs_corrs, dtype=np.float64)
+    p_thr = 0.05
+    c_thr = 0.3
+    sig = (pvals < p_thr) & (abs_corrs >= c_thr)
+
+    return {
+        "corr_threshold": float(c_thr),
+        "pvalue_threshold": float(p_thr),
+        "significant_pair_count": int(np.sum(sig)),
+        "significant_pair_rate": float(np.mean(sig)) if sig.size > 0 else 0.0,
+        "mean_pvalue": float(np.mean(pvals)) if pvals.size > 0 else 1.0,
+        "max_pvalue": float(np.max(pvals)) if pvals.size > 0 else 1.0,
+        "mean_abs_corr": float(np.mean(abs_corrs)) if abs_corrs.size > 0 else 0.0,
+    }
+
+
 class CaseAEvaluator:
     def __init__(self, case_dir, logger=None):
         self.case_dir = case_dir
@@ -347,12 +393,19 @@ class CaseAEvaluator:
             )
 
         slot_readable = []
+        usage_ratio = np.mean(routing_signature, axis=0).astype(np.float32)
+        support_threshold = 1.0 / max(1, num_experts)
+        support_clients = np.sum(routing_signature >= support_threshold, axis=0).astype(
+            np.int64
+        )
         for e in range(slot_purity.shape[0]):
             major = int(slot_majority[e])
             slot_readable.append(
                 {
                     "expert_id": int(e),
                     "purity": float(slot_purity[e]),
+                    "usage_ratio": float(usage_ratio[e]),
+                    "supporting_clients": int(support_clients[e]),
                     "majority_mechanism_id": major,
                     "majority_mechanism_name": (
                         mechanism_names[major]
@@ -362,6 +415,29 @@ class CaseAEvaluator:
                 }
             )
 
+        redundant_pairs = []
+        if routing_signature.shape[0] > 1 and routing_signature.shape[1] > 1:
+            corr_mat = np.corrcoef(routing_signature.T)
+            if np.ndim(corr_mat) == 2:
+                for i in range(corr_mat.shape[0]):
+                    for j in range(i + 1, corr_mat.shape[1]):
+                        corr_ij = float(corr_mat[i, j])
+                        if np.isfinite(corr_ij) and corr_ij >= 0.8:
+                            redundant_pairs.append(
+                                {
+                                    "expert_i": int(i),
+                                    "expert_j": int(j),
+                                    "corr": corr_ij,
+                                }
+                            )
+
+        expert_diagnostics = {
+            "avg_purity": float(np.mean(slot_purity)) if slot_purity.size > 0 else 0.0,
+            "avg_usage": float(np.mean(usage_ratio)) if usage_ratio.size > 0 else 0.0,
+            "support_threshold": float(support_threshold),
+            "redundant_pairs": redundant_pairs,
+        }
+
         summary = {
             "case": "A",
             "npz": "learned_case_a_eval.npz",
@@ -370,6 +446,7 @@ class CaseAEvaluator:
             "aligned_pairs_signed": aligned_pairs_readable,
             "cluster_to_mechanism_mapping": cluster_mapping,
             "expert_slot": slot_readable,
+            "expert_diagnostics": expert_diagnostics,
             "files": {
                 "routing_vs_reference_csv": os.path.basename(routing_csv),
                 "expert_mechanism_corr_csv": os.path.basename(corr_csv),
@@ -416,6 +493,37 @@ class CaseAEvaluator:
             if self.node_soft_mixture is None
             else self.node_soft_mixture[client_ids].astype(np.float32)
         )
+        recalc_node_soft_subset = None
+        if all("node_soft_recalc_target" in u for u in uploads):
+            recalc_list = []
+            for u in uploads:
+                t = u.get("node_soft_recalc_target")
+                if t is None:
+                    recalc_list = []
+                    break
+                if hasattr(t, "numpy"):
+                    t_np = t.numpy()
+                else:
+                    t_np = np.asarray(t, dtype=np.float32)
+                recalc_list.append(np.asarray(t_np, dtype=np.float32).reshape(-1))
+
+            if len(recalc_list) == len(uploads):
+                max_dim = max(arr.shape[0] for arr in recalc_list)
+                stacked = np.zeros((len(recalc_list), max_dim), dtype=np.float32)
+                for i, arr in enumerate(recalc_list):
+                    use = min(max_dim, arr.shape[0])
+                    stacked[i, :use] = arr[:use]
+                if stacked.shape[1] > oracle_subset.shape[1]:
+                    stacked = stacked[:, : oracle_subset.shape[1]]
+                elif stacked.shape[1] < oracle_subset.shape[1]:
+                    pad = np.zeros(
+                        (stacked.shape[0], oracle_subset.shape[1] - stacked.shape[1]),
+                        dtype=np.float32,
+                    )
+                    stacked = np.concatenate([stacked, pad], axis=1)
+                stacked = np.clip(stacked, 0.0, None)
+                stacked = stacked / np.maximum(stacked.sum(axis=1, keepdims=True), 1e-8)
+                recalc_node_soft_subset = stacked.astype(np.float32)
 
         routing_metrics = self._routing_oracle_metrics(routing_signature, oracle_subset)
         slot_purity, slot_majority = self._expert_slot_purity(
@@ -468,6 +576,37 @@ class CaseAEvaluator:
                 num_mechanisms=node_soft_subset.shape[1],
             )
 
+        recalc_metrics = None
+        recalc_slot_purity = None
+        recalc_slot_majority = None
+        recalc_cluster_purity = 0.0
+        recalc_cluster_matching_acc = 0.0
+        recalc_cluster_mapping = []
+        recalc_contingency = np.zeros_like(contingency)
+        if recalc_node_soft_subset is not None:
+            recalc_metrics = self._routing_oracle_metrics(
+                routing_signature, recalc_node_soft_subset
+            )
+            recalc_slot_purity, recalc_slot_majority = self._expert_slot_purity(
+                routing_signature, recalc_metrics["oracle_label"]
+            )
+            recalc_label_by_cid = {
+                int(cid): int(lb)
+                for cid, lb in zip(
+                    client_ids.tolist(), recalc_metrics["oracle_label"].tolist()
+                )
+            }
+            (
+                recalc_cluster_purity,
+                recalc_cluster_matching_acc,
+                recalc_contingency,
+                recalc_cluster_mapping,
+            ) = self._cluster_matching_metrics(
+                bank_members,
+                recalc_label_by_cid,
+                num_mechanisms=recalc_node_soft_subset.shape[1],
+            )
+
         if node_soft_metrics is not None:
             primary_reference_name = "node_soft_mixture"
             primary_metrics = node_soft_metrics
@@ -502,6 +641,48 @@ class CaseAEvaluator:
             signed_vals = np.asarray([], dtype=np.float32)
         strong_corr_threshold = 0.5
         strong_pair_count = int(np.sum(np.abs(signed_vals) >= strong_corr_threshold))
+        primary_sig = _aligned_pair_significance(
+            routing_signature,
+            primary_subset,
+            primary_metrics["aligned_pairs_signed"],
+        )
+        oracle_sig = _aligned_pair_significance(
+            routing_signature,
+            oracle_subset,
+            routing_metrics["aligned_pairs_signed"],
+        )
+
+        o1_pass = bool(
+            (float(primary_metrics["aligned_abs_pearson"]) >= 0.5)
+            and (int(strong_pair_count) >= 2)
+        )
+        o2_pass = bool(
+            (float(primary_metrics["aligned_abs_pearson"]) >= 0.4)
+            and (float(primary_metrics["routing_aligned_acc_signed"]) >= 0.4)
+            and (float(primary_sig["significant_pair_rate"]) >= 0.5)
+        )
+        o3_pass = bool(
+            (float(primary_cluster_purity) >= 0.8)
+            and (float(primary_cluster_matching_acc) >= 0.45)
+        )
+        pass_count = int(o1_pass) + int(o2_pass) + int(o3_pass)
+        if pass_count == 3:
+            support_level = "strong_support"
+        elif pass_count == 2:
+            support_level = "partial_support"
+        elif pass_count == 1:
+            support_level = "weak_support"
+        else:
+            support_level = "not_supported"
+
+        observation_status = {
+            "o1_pass": bool(o1_pass),
+            "o2_pass": bool(o2_pass),
+            "o3_pass": bool(o3_pass),
+            "pass_count": int(pass_count),
+            "support_level": support_level,
+        }
+
         observation_dashboard = {
             "primary_reference": primary_reference_name,
             "o1_expert_mechanism_correspondence": {
@@ -519,11 +700,13 @@ class CaseAEvaluator:
                 "aligned_abs_pearson": float(primary_metrics["aligned_abs_pearson"]),
                 "positive_pair_ratio": float(primary_metrics["positive_pair_ratio"]),
             },
+            "o2_significance": primary_sig,
             "o3_server_matching_quality": {
                 "cluster_purity": float(primary_cluster_purity),
                 "cluster_matching_acc": float(primary_cluster_matching_acc),
                 "cluster_to_mechanism_mapping": primary_cluster_mapping,
             },
+            "status": observation_status,
         }
         if node_soft_metrics is not None:
             dominant_oracle = np.argmax(oracle_subset, axis=1).astype(np.int64)
@@ -571,12 +754,67 @@ class CaseAEvaluator:
                         routing_metrics["positive_pair_ratio"]
                     ),
                 },
+                "o2_significance": oracle_sig,
                 "o3_server_matching_quality": {
                     "cluster_purity": float(cluster_purity),
                     "cluster_matching_acc": float(matching_acc),
                     "cluster_to_mechanism_mapping": cluster_mapping,
                 },
             }
+
+        if recalc_metrics is not None:
+            recalc_sig = _aligned_pair_significance(
+                routing_signature,
+                recalc_node_soft_subset,
+                recalc_metrics["aligned_pairs_signed"],
+            )
+            observation_dashboard["secondary_reference_subgraph_recalc_node_soft"] = {
+                "o1_expert_mechanism_correspondence": {
+                    "aligned_signed_pearson": float(
+                        recalc_metrics["aligned_signed_pearson"]
+                    ),
+                    "strong_pair_corr_threshold": float(strong_corr_threshold),
+                    "strong_pair_count": int(
+                        np.sum(
+                            np.abs(
+                                np.asarray(
+                                    [
+                                        recalc_metrics["pearson_matrix"][int(e), int(m)]
+                                        for e, m in recalc_metrics[
+                                            "aligned_pairs_signed"
+                                        ].tolist()
+                                    ],
+                                    dtype=np.float32,
+                                )
+                            )
+                            >= strong_corr_threshold
+                        )
+                    ),
+                    "num_aligned_pairs": int(
+                        recalc_metrics["aligned_pairs_signed"].shape[0]
+                    ),
+                },
+                "o2_routing_recalc_node_soft_correlation": {
+                    "routing_aligned_acc": float(
+                        recalc_metrics["routing_aligned_acc_signed"]
+                    ),
+                    "aligned_abs_pearson": float(recalc_metrics["aligned_abs_pearson"]),
+                    "positive_pair_ratio": float(recalc_metrics["positive_pair_ratio"]),
+                },
+                "o2_significance": recalc_sig,
+                "o3_server_matching_quality": {
+                    "cluster_purity": float(recalc_cluster_purity),
+                    "cluster_matching_acc": float(recalc_cluster_matching_acc),
+                    "cluster_to_mechanism_mapping": recalc_cluster_mapping,
+                },
+            }
+
+            if node_soft_subset is not None:
+                dom_soft = np.argmax(node_soft_subset, axis=1).astype(np.int64)
+                dom_recalc = np.argmax(recalc_node_soft_subset, axis=1).astype(np.int64)
+                observation_dashboard.setdefault("reference_consistency", {})[
+                    "dominant_match_rate_node_soft_vs_recalc_node_soft"
+                ] = float(np.mean(dom_soft == dom_recalc))
 
         bank_prototypes = (
             None
@@ -672,6 +910,43 @@ class CaseAEvaluator:
                 [node_soft_cluster_matching_acc], dtype=np.float32
             ),
             node_soft_cluster_contingency=node_soft_contingency.astype(np.int64),
+            recalc_node_soft_routing_aligned_acc=np.asarray(
+                [
+                    (
+                        0.0
+                        if recalc_metrics is None
+                        else recalc_metrics["routing_aligned_acc_signed"]
+                    )
+                ],
+                dtype=np.float32,
+            ),
+            recalc_node_soft_aligned_abs_pearson=np.asarray(
+                [
+                    (
+                        0.0
+                        if recalc_metrics is None
+                        else recalc_metrics["aligned_abs_pearson"]
+                    )
+                ],
+                dtype=np.float32,
+            ),
+            recalc_node_soft_aligned_signed_pearson=np.asarray(
+                [
+                    (
+                        0.0
+                        if recalc_metrics is None
+                        else recalc_metrics["aligned_signed_pearson"]
+                    )
+                ],
+                dtype=np.float32,
+            ),
+            recalc_node_soft_cluster_purity=np.asarray(
+                [recalc_cluster_purity], dtype=np.float32
+            ),
+            recalc_node_soft_cluster_matching_acc=np.asarray(
+                [recalc_cluster_matching_acc], dtype=np.float32
+            ),
+            recalc_node_soft_cluster_contingency=recalc_contingency.astype(np.int64),
             bank_prototypes=(
                 bank_prototypes
                 if bank_prototypes is not None
@@ -692,6 +967,10 @@ class CaseAEvaluator:
             "negative_pair_ratio": primary_metrics["negative_pair_ratio"],
             "cluster_purity": primary_cluster_purity,
             "cluster_matching_acc": primary_cluster_matching_acc,
+            "o1_pass": 1.0 if o1_pass else 0.0,
+            "o2_pass": 1.0 if o2_pass else 0.0,
+            "o3_pass": 1.0 if o3_pass else 0.0,
+            "o2_significant_pair_rate": float(primary_sig["significant_pair_rate"]),
             "target_oracle_routing_aligned_acc": routing_metrics[
                 "routing_aligned_acc_signed"
             ],
@@ -701,6 +980,9 @@ class CaseAEvaluator:
             ],
             "target_oracle_cluster_purity": cluster_purity,
             "target_oracle_cluster_matching_acc": matching_acc,
+            "target_oracle_o2_significant_pair_rate": float(
+                oracle_sig["significant_pair_rate"]
+            ),
         }
         if node_soft_metrics is not None:
             metrics["node_soft_routing_aligned_acc"] = node_soft_metrics[
@@ -715,12 +997,32 @@ class CaseAEvaluator:
             metrics["node_soft_cluster_purity"] = node_soft_cluster_purity
             metrics["node_soft_cluster_matching_acc"] = node_soft_cluster_matching_acc
 
+        if recalc_metrics is not None:
+            metrics["recalc_node_soft_routing_aligned_acc"] = recalc_metrics[
+                "routing_aligned_acc_signed"
+            ]
+            metrics["recalc_node_soft_aligned_abs_pearson"] = recalc_metrics[
+                "aligned_abs_pearson"
+            ]
+            metrics["recalc_node_soft_aligned_signed_pearson"] = recalc_metrics[
+                "aligned_signed_pearson"
+            ]
+            metrics["recalc_node_soft_cluster_purity"] = recalc_cluster_purity
+            metrics["recalc_node_soft_cluster_matching_acc"] = (
+                recalc_cluster_matching_acc
+            )
+
         full_payload = {
             "primary_reference": primary_reference_name,
             "routing_signature": routing_signature.tolist(),
             "oracle_mixture": oracle_subset.tolist(),
             "node_soft_mixture": (
                 None if node_soft_subset is None else node_soft_subset.tolist()
+            ),
+            "recalc_node_soft_mixture": (
+                None
+                if recalc_node_soft_subset is None
+                else recalc_node_soft_subset.tolist()
             ),
             "reference_mixture": primary_subset.tolist(),
             "primary_pearson_matrix": primary_metrics["pearson_matrix"].tolist(),
@@ -741,9 +1043,12 @@ class CaseAEvaluator:
             "primary_cluster_to_mechanism_mapping": primary_cluster_mapping,
             "node_soft_cluster_contingency": node_soft_contingency.tolist(),
             "node_soft_cluster_to_mechanism_mapping": node_soft_cluster_mapping,
+            "recalc_node_soft_cluster_contingency": recalc_contingency.tolist(),
+            "recalc_node_soft_cluster_to_mechanism_mapping": recalc_cluster_mapping,
             "cluster_purity": float(cluster_purity),
             "cluster_matching_acc": float(matching_acc),
             "observation_dashboard": observation_dashboard,
+            "observation_status": observation_status,
             "metrics": {k: float(v) for k, v in metrics.items()},
         }
 

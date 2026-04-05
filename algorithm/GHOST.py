@@ -8,6 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from algorithm.Base import BaseClient, BaseServer
+from datasets.synthetic_node_scorer import generate_synthetic_node_scores
 from utils.case_eval import CaseAEvaluator
 
 
@@ -97,9 +98,12 @@ class ExpertRouter(nn.Module):
 # 全局专家库  用于聚合和存储从客户端上传的专家知识  包括专家原型 专家状态和路由器偏好
 # 这里一个问题是它是将样本多、全局置信度高的客户端的路由权重更大
 class GlobalExpertBank:
-    def __init__(self, match_tau=0.75, max_bank_size=16):
+    def __init__(
+        self, match_tau=0.75, max_bank_size=16, log_compress_sample_weight=True
+    ):
         self.match_tau = match_tau
         self.max_bank_size = max_bank_size
+        self.log_compress_sample_weight = bool(log_compress_sample_weight)
         self.prototypes = None
         self.expert_states = []
         self.routing_prior = None
@@ -129,18 +133,23 @@ class GlobalExpertBank:
 
         for upload in uploads:
             num_samples = float(upload["num_samples"])
+            sample_scale = (
+                float(np.log1p(max(num_samples, 0.0)))
+                if self.log_compress_sample_weight
+                else num_samples
+            )
             global_conf = float(upload["global_confidence"])
             protos = upload["expert_prototypes"].float()
             exp_states = upload["expert_states"]
             exp_conf = upload["expert_confidence"].float()
 
             routing_items.append(
-                (num_samples * global_conf, upload["routing_signature"].float())
+                (sample_scale * global_conf, upload["routing_signature"].float())
             )
 
             for expert_idx in range(protos.shape[0]):
                 weight = (
-                    num_samples
+                    sample_scale
                     * float(exp_conf[expert_idx].item())
                     * max(global_conf, 1e-4)
                 )
@@ -230,7 +239,11 @@ class GHOSTServer(BaseServer):
             "cuda:" + str(args.device_id) if torch.cuda.is_available() else "cpu"
         )
         self.bank = GlobalExpertBank(
-            match_tau=args.expert_match_tau, max_bank_size=args.global_bank_size
+            match_tau=args.expert_match_tau,
+            max_bank_size=args.global_bank_size,
+            log_compress_sample_weight=(
+                int(getattr(args, "bank_weight_log_compress", 1)) == 1
+            ),
         )
         self.case_a_evaluator = None
         case_eval_dir = getattr(args, "case_eval_dir", None)
@@ -417,12 +430,37 @@ class GHOSTClient(BaseClient):
         self.router_temperature_final = float(
             getattr(args, "router_temperature_final", args.router_temperature)
         )
+        if int(getattr(args, "num_rounds", 1)) == 1:
+            self.router_temperature_final = max(
+                self.router_temperature_final,
+                float(getattr(args, "router_temperature_min_oneshot", 0.2)),
+            )
         self.router_temperature_schedule = str(
             getattr(args, "router_temperature_schedule", "linear")
         ).lower()
         self.router_topk = int(max(0, getattr(args, "router_topk", 0)))
-        self.routing_prior_mix = args.routing_prior_mix
+        if int(getattr(args, "num_rounds", 1)) == 1 and self.router_topk == 1:
+            self.router_topk = 2
+        self.router_topk_warmup_ratio = float(
+            np.clip(getattr(args, "router_topk_warmup_ratio", 0.3), 0.0, 1.0)
+        )
+        self.oneshot_curriculum_enabled = (
+            int(getattr(args, "oneshot_curriculum_enabled", 1)) == 1
+        )
+        self.routing_prior_mix_start = float(
+            getattr(args, "routing_prior_mix_start", 0.0)
+        )
+        self.routing_prior_mix_end = float(
+            getattr(args, "routing_prior_mix_end", args.routing_prior_mix)
+        )
         self.bank_blend = args.bank_blend
+        self.bank_blend_high = float(getattr(args, "bank_blend_high", 0.3))
+        self.bank_sim_threshold_low = float(
+            getattr(args, "bank_sim_threshold_low", 0.5)
+        )
+        self.bank_sim_threshold_high = float(
+            getattr(args, "bank_sim_threshold_high", 0.8)
+        )
         self.router_entropy_weight_base = float(args.router_entropy_weight)
         self.router_entropy_weight_late = float(
             getattr(args, "router_entropy_weight_late", args.router_entropy_weight)
@@ -434,9 +472,20 @@ class GHOSTClient(BaseClient):
         self.router_schedule_warmup_ratio = float(
             np.clip(getattr(args, "router_schedule_warmup_ratio", 0.5), 0.0, 1.0)
         )
+        self.expert_decorr_weight = float(getattr(args, "expert_decorr_weight", 0.02))
+        self.expert_decorr_margin = float(getattr(args, "expert_decorr_margin", 0.2))
+        self.router_supervision_weight = float(
+            getattr(args, "router_supervision_weight", 0.2)
+        )
+        self.router_supervision_mode = str(
+            getattr(args, "router_supervision_mode", "kl")
+        ).lower()
+        self.expert_anchor_weight = float(getattr(args, "expert_anchor_weight", 0.1))
         self.private_gate_enabled = int(getattr(args, "private_gate_enabled", 1)) == 1
         self.local_step = 0
         self.total_local_steps = max(1, int(args.num_rounds) * int(args.T_L))
+        self.cached_node_soft_matrix = None
+        self.cached_node_soft_target = None
 
         hidden_dim = self._infer_hidden_dim()
         rank = min(args.expert_rank, hidden_dim)
@@ -474,6 +523,10 @@ class GHOSTClient(BaseClient):
             / self.num_shared_experts
         )
 
+        self.cached_node_soft_matrix, self.cached_node_soft_target = (
+            self._infer_local_node_soft_reference()
+        )
+
     def _infer_hidden_dim(self):
         self.model.eval()
         with torch.no_grad():
@@ -487,6 +540,106 @@ class GHOSTClient(BaseClient):
             if int(mask.sum().item()) > 0:
                 return mask
         return torch.ones(len(self.data.y), dtype=torch.bool, device=self.data.y.device)
+
+    def _align_target_dim(self, vec):
+        vec = vec.view(-1)
+        if vec.numel() <= 0:
+            return None
+        if vec.numel() > self.num_shared_experts:
+            vec = vec[: self.num_shared_experts]
+        elif vec.numel() < self.num_shared_experts:
+            pad = torch.full(
+                (self.num_shared_experts - vec.numel(),),
+                1e-6,
+                dtype=vec.dtype,
+                device=vec.device,
+            )
+            vec = torch.cat([vec, pad], dim=0)
+        vec = vec.clamp_min(0.0)
+        return vec / vec.sum().clamp_min(1e-8)
+
+    def _align_matrix_dim(self, mat):
+        if mat is None or mat.ndim != 2 or mat.shape[0] <= 0:
+            return None
+        if mat.shape[1] > self.num_shared_experts:
+            mat = mat[:, : self.num_shared_experts]
+        elif mat.shape[1] < self.num_shared_experts:
+            pad = torch.full(
+                (mat.shape[0], self.num_shared_experts - mat.shape[1]),
+                1e-6,
+                dtype=mat.dtype,
+                device=mat.device,
+            )
+            mat = torch.cat([mat, pad], dim=1)
+        mat = mat.clamp_min(0.0)
+        return mat / mat.sum(dim=1, keepdim=True).clamp_min(1e-8)
+
+    def _infer_local_node_soft_reference(self):
+        matrix = None
+        target = None
+
+        if hasattr(self.data, "node_soft_matrix_recalc"):
+            matrix = self.data.node_soft_matrix_recalc.detach().cpu().float()
+        elif hasattr(self.data, "node_soft_matrix"):
+            matrix = self.data.node_soft_matrix.detach().cpu().float()
+
+        if matrix is None:
+            try:
+                scores = generate_synthetic_node_scores(
+                    self.data,
+                    latent_strength=float(
+                        getattr(self.args, "case_a_synthetic_latent_strength", 0.8)
+                    ),
+                )
+                mat_np = np.stack(
+                    [
+                        scores["community"],
+                        scores["boundary"],
+                        scores["heterophily"],
+                        scores["feature_score"],
+                    ],
+                    axis=1,
+                )
+                mat_np = np.clip(mat_np, 0.0, None)
+                mat_np = mat_np / np.maximum(mat_np.sum(axis=1, keepdims=True), 1e-8)
+                matrix = torch.tensor(mat_np, dtype=torch.float32)
+            except Exception:
+                matrix = None
+
+        if hasattr(self.data, "node_soft_target_recalc"):
+            target = self.data.node_soft_target_recalc.detach().cpu().float().view(-1)
+        elif hasattr(self.data, "node_soft_target"):
+            target = self.data.node_soft_target.detach().cpu().float().view(-1)
+        elif matrix is not None:
+            target = matrix.mean(dim=0)
+
+        return matrix, target
+
+    def _get_router_supervision(self, train_mask):
+        matrix = self.cached_node_soft_matrix
+        target = self.cached_node_soft_target
+
+        out_matrix = None
+        if (
+            matrix is not None
+            and matrix.ndim == 2
+            and matrix.shape[0] == len(self.data.y)
+        ):
+            mat = matrix.to(self.device)
+            if int(train_mask.sum().item()) > 0:
+                target = mat[train_mask].mean(dim=0)
+            else:
+                target = mat.mean(dim=0)
+            out_matrix = mat
+
+        if target is None:
+            return None, None
+
+        target = self._align_target_dim(target.to(self.device).float())
+        out_matrix = (
+            self._align_matrix_dim(out_matrix) if out_matrix is not None else None
+        )
+        return target, out_matrix
 
     def _schedule_progress(self):
         if self.total_local_steps <= 1:
@@ -529,6 +682,27 @@ class GHOSTClient(BaseClient):
         )
         return float(ent_w), float(bal_w)
 
+    def _current_routing_prior_mix(self):
+        if not self.oneshot_curriculum_enabled:
+            return float(np.clip(self.routing_prior_mix_end, 0.0, 1.0))
+        p = self._schedule_progress()
+        mix = (
+            self.routing_prior_mix_start
+            + (self.routing_prior_mix_end - self.routing_prior_mix_start) * p
+        )
+        return float(np.clip(mix, 0.0, 1.0))
+
+    def _current_topk(self):
+        fixed_topk = min(int(self.router_topk), self.num_shared_experts)
+        if fixed_topk <= 0:
+            return 0
+        if not self.oneshot_curriculum_enabled:
+            return fixed_topk
+        p = self._schedule_progress()
+        if p < float(self.router_topk_warmup_ratio):
+            return 0
+        return fixed_topk
+
     def _route(self, emb, use_prior=True, temperature=None):
         prior = None
         if use_prior:
@@ -538,12 +712,13 @@ class GHOSTClient(BaseClient):
         )
         probs = self.router(emb, prior=prior, temperature=router_temp)
         if use_prior:
+            prior_mix = self._current_routing_prior_mix()
             probs = (
-                1.0 - self.routing_prior_mix
-            ) * probs + self.routing_prior_mix * self.routing_prior.unsqueeze(0)
+                1.0 - prior_mix
+            ) * probs + prior_mix * self.routing_prior.unsqueeze(0)
             probs = probs / probs.sum(dim=1, keepdim=True).clamp_min(1e-8)
 
-        topk = min(int(self.router_topk), self.num_shared_experts)
+        topk = self._current_topk()
         if topk > 0 and topk < self.num_shared_experts:
             top_vals, top_idx = torch.topk(probs, k=topk, dim=1)
             masked = torch.zeros_like(probs)
@@ -593,9 +768,51 @@ class GHOSTClient(BaseClient):
         expert_load = probs[train_mask].mean(dim=0)
         target = torch.ones_like(expert_load) / self.num_shared_experts
         balance = ((expert_load - target) ** 2).sum()
+
+        router_target, mech_matrix = self._get_router_supervision(train_mask)
+        if router_target is not None:
+            route_mean = probs[train_mask].mean(dim=0).clamp_min(1e-8)
+            log_route = torch.log(route_mean)
+            if self.router_supervision_mode == "ce":
+                loss_route_sup = -(router_target * log_route).sum()
+            else:
+                loss_route_sup = F.kl_div(
+                    log_route, router_target, reduction="sum", log_target=False
+                )
+        else:
+            loss_route_sup = torch.tensor(0.0, device=self.device)
+
+        protos = self._compute_expert_prototypes(emb, probs, train_mask)
+        protos = F.normalize(protos, p=2, dim=1)
+        sim_mat = torch.matmul(protos, protos.t())
+        eye = torch.eye(sim_mat.shape[0], device=sim_mat.device, dtype=torch.bool)
+        off_diag = sim_mat[~eye]
+        if off_diag.numel() > 0:
+            loss_decorr = torch.relu(off_diag - self.expert_decorr_margin).mean()
+        else:
+            loss_decorr = torch.tensor(0.0, device=sim_mat.device)
+
+        if mech_matrix is not None:
+            mech_protos = self._compute_mechanism_prototypes(
+                emb, mech_matrix, train_mask
+            )
+            mech_protos = F.normalize(mech_protos, p=2, dim=1)
+            k = min(protos.shape[0], mech_protos.shape[0])
+            anchor_cos = F.cosine_similarity(protos[:k], mech_protos[:k], dim=1)
+            loss_anchor = (1.0 - anchor_cos).mean()
+        else:
+            loss_anchor = torch.tensor(0.0, device=self.device)
+
         ent_weight, bal_weight = self._current_regularization_weights()
 
-        loss_moe = loss_cls + ent_weight * entropy + bal_weight * balance
+        loss_moe = (
+            loss_cls
+            + ent_weight * entropy
+            + bal_weight * balance
+            + self.router_supervision_weight * loss_route_sup
+            + self.expert_anchor_weight * loss_anchor
+            + self.expert_decorr_weight * loss_decorr
+        )
         loss_moe.backward()
         self.expert_optimizer.step()
         self.local_step += 1
@@ -610,6 +827,16 @@ class GHOSTClient(BaseClient):
             w = probs_mask[:, idx]
             prototype = (w.unsqueeze(1) * emb_mask).sum(dim=0) / w.sum().clamp_min(1e-8)
             prototypes.append(prototype)
+        return torch.stack(prototypes, dim=0)
+
+    def _compute_mechanism_prototypes(self, emb, mech_matrix, mask):
+        emb_mask = emb[mask]
+        mech_mask = mech_matrix[mask]
+        prototypes = []
+        for idx in range(mech_mask.shape[1]):
+            w = mech_mask[:, idx]
+            proto = (w.unsqueeze(1) * emb_mask).sum(dim=0) / w.sum().clamp_min(1e-8)
+            prototypes.append(proto)
         return torch.stack(prototypes, dim=0)
 
     def export_knowledge_package(self):
@@ -633,7 +860,11 @@ class GHOSTClient(BaseClient):
             exp_var = probs[mask].var(dim=0, unbiased=False)
             exp_confidence = (1.0 - exp_var).clamp(min=0.05, max=1.0).cpu()
 
-        return {
+            node_soft_recalc_target, _ = self._get_router_supervision(mask)
+            if node_soft_recalc_target is not None:
+                node_soft_recalc_target = node_soft_recalc_target.detach().cpu()
+
+        payload = {
             "num_samples": float(self.num_samples),
             "encoder_state": _clone_state_dict(self.model),
             "expert_prototypes": protos,
@@ -644,6 +875,9 @@ class GHOSTClient(BaseClient):
             "expert_confidence": exp_confidence,
             "global_confidence": global_confidence,
         }
+        if node_soft_recalc_target is not None:
+            payload["node_soft_recalc_target"] = node_soft_recalc_target
+        return payload
 
     def export_runtime_matrices(self, use_prior=True):
         self.model.eval()
@@ -659,14 +893,16 @@ class GHOSTClient(BaseClient):
             "expert_prototypes": protos,
             "routing_prior": self.routing_prior,
             "router_temperature": float(self._current_temperature()),
-            "router_topk": int(self.router_topk),
+            "router_topk": int(self._current_topk()),
+            "routing_prior_mix": float(self._current_routing_prior_mix()),
             "use_prior": bool(use_prior),
         }
 
-    def _load_blended_state(self, module, global_state):
+    def _load_blended_state(self, module, global_state, blend_alpha=None):
         local_state = module.state_dict()
         blended = {}
-        alpha = float(self.bank_blend)
+        alpha = float(self.bank_blend if blend_alpha is None else blend_alpha)
+        alpha = float(np.clip(alpha, 0.0, 1.0))
         for name, value in local_state.items():
             if name not in global_state:
                 blended[name] = value
@@ -704,9 +940,21 @@ class GHOSTClient(BaseClient):
                 _cosine_similarity(local_protos[local_idx], bank_prototypes[gid])
                 for gid in range(bank_prototypes.shape[0])
             ]
-            best_gid = int(torch.tensor(similarities).argmax().item())
+            sim_tensor = torch.tensor(similarities)
+            best_gid = int(sim_tensor.argmax().item())
+            best_sim = float(sim_tensor[best_gid].item())
+
+            if best_sim >= self.bank_sim_threshold_high:
+                blend_alpha = min(self.bank_blend, self.bank_blend_high)
+            elif best_sim >= self.bank_sim_threshold_low:
+                blend_alpha = self.bank_blend
+            else:
+                continue
+
             self._load_blended_state(
-                self.shared_experts[local_idx], bank_states[best_gid]
+                self.shared_experts[local_idx],
+                bank_states[best_gid],
+                blend_alpha=blend_alpha,
             )
 
     def evaluate(self, split="test"):

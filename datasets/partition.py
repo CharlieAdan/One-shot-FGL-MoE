@@ -6,7 +6,6 @@ import torch
 from torch_geometric.data import Data
 
 
-
 def get_subgraph_by_node(dataset, node_list):
     node_id_set = set(node_list)
     global_id_to_local_id = {}
@@ -27,10 +26,15 @@ def get_subgraph_by_node(dataset, node_list):
     local_edge_index = torch.tensor(local_edge_list).t()
     if not local_edge_list:
         local_edge_index = torch.empty((2, 0), dtype=torch.int64)
-    local_subgraph = Data(x=dataset.x[node_list], edge_index=local_edge_index, y=dataset.y[node_list])
+    local_subgraph = Data(
+        x=dataset.x[node_list], edge_index=local_edge_index, y=dataset.y[node_list]
+    )
+    if hasattr(dataset, "community_id"):
+        local_subgraph.community_id = dataset.community_id[node_list]
     local_subgraph.global_map = local_id_to_global_id
 
     return local_subgraph
+
 
 def louvain_partitioner(data, num_clients):
     G = nx.Graph()
@@ -39,20 +43,17 @@ def louvain_partitioner(data, num_clients):
     edges = data.edge_index.numpy()
     for i in range(edges.shape[1]):
         G.add_edge(edges[0, i], edges[1, i])
-    
+
     for i, feature in enumerate(data.x.numpy()):
-        G.nodes[i]['feature'] = feature
+        G.nodes[i]["feature"] = feature
 
-
-    
     le = LabelEncoder()
     labels = le.fit_transform(data.y.numpy())
     for i, label in enumerate(labels):
-        G.nodes[i]['label'] = label
+        G.nodes[i]["label"] = label
 
     partition = community_louvain.best_partition(G)
 
-   
     community_dict = {}
     for node, community in partition.items():
         if community not in community_dict:
@@ -85,10 +86,17 @@ def louvain_partitioner(data, num_clients):
         node_map = {node: i for i, node in enumerate(nodes)}
         sub_edge_index = []
         for i in range(data.edge_index.size(1)):
-            if data.edge_index[0, i].item() in node_map and data.edge_index[1, i].item() in node_map:
-                sub_edge_index.append([node_map[data.edge_index[0, i].item()], node_map[data.edge_index[1, i].item()]])
+            if (
+                data.edge_index[0, i].item() in node_map
+                and data.edge_index[1, i].item() in node_map
+            ):
+                sub_edge_index.append(
+                    [
+                        node_map[data.edge_index[0, i].item()],
+                        node_map[data.edge_index[1, i].item()],
+                    ]
+                )
         sub_edge_index = torch.tensor(sub_edge_index, dtype=torch.long).t().contiguous()
-
 
         sub_x = data.x[nodes]
         sub_y = data.y[nodes]
@@ -115,6 +123,7 @@ def louvain_partitioner(data, num_clients):
         clients_data.append(sub_data)
 
     import matplotlib.pyplot as plt
+
     listy = data.y.tolist()
     num_classes = len(np.unique(listy))
     label_distribution = [[] for _ in range(num_classes)]
@@ -138,30 +147,28 @@ def dirichlet_partitioner1(data, num_clients, alpha, a, b):
         G.add_edge(edges[0, i], edges[1, i])
 
     for i, feature in enumerate(data.x.numpy()):
-        G.nodes[i]['feature'] = feature
-
+        G.nodes[i]["feature"] = feature
 
     le = LabelEncoder()
     labels = le.fit_transform(data.y.numpy())
     for i, label in enumerate(labels):
-        G.nodes[i]['label'] = label
+        G.nodes[i]["label"] = label
 
-    labels = nx.get_node_attributes(G, 'label')
+    labels = nx.get_node_attributes(G, "label")
     unique_labels = list(set(labels.values()))
     num_classes = len(unique_labels)
 
-    label_distribution = np.random.dirichlet([alpha]*num_clients, num_classes)
+    label_distribution = np.random.dirichlet([alpha] * num_clients, num_classes)
     class_indices = [[] for _ in range(num_classes)]
     for i in range(data.num_nodes):
         class_indices[data.y[i]].append(i)
 
     clients_nodes = [[] for _ in range(num_clients)]
     for k_idcs, fracs in zip(class_indices, label_distribution):
-        for i, idcs in enumerate(np.split(k_idcs, (np.cumsum(fracs)[:-1] * len(k_idcs)).astype(int))):
+        for i, idcs in enumerate(
+            np.split(k_idcs, (np.cumsum(fracs)[:-1] * len(k_idcs)).astype(int))
+        ):
             clients_nodes[i].extend(idcs)
-
-
-
 
     clients_data = []
     for nodes in clients_nodes:
@@ -169,10 +176,17 @@ def dirichlet_partitioner1(data, num_clients, alpha, a, b):
 
         sub_edge_index = []
         for i in range(data.edge_index.size(1)):
-            if data.edge_index[0, i].item() in node_map and data.edge_index[1, i].item() in node_map:
-                sub_edge_index.append([node_map[data.edge_index[0, i].item()], node_map[data.edge_index[1, i].item()]])
+            if (
+                data.edge_index[0, i].item() in node_map
+                and data.edge_index[1, i].item() in node_map
+            ):
+                sub_edge_index.append(
+                    [
+                        node_map[data.edge_index[0, i].item()],
+                        node_map[data.edge_index[1, i].item()],
+                    ]
+                )
         sub_edge_index = torch.tensor(sub_edge_index, dtype=torch.long).t().contiguous()
-
 
         sub_x = data.x[nodes]
         sub_y = data.y[nodes]
@@ -206,6 +220,7 @@ def dirichlet_partitioner1(data, num_clients, alpha, a, b):
         clients_data.append(sub_data)
 
     import matplotlib.pyplot as plt
+
     label_distribution = [[] for _ in range(num_classes)]
     for cid, client_data in enumerate(clients_data):
         for label in client_data.y:
@@ -235,7 +250,7 @@ def dirichlet_partitioner(data, num_clients, alpha, least_samples, dirichlet_try
     try_cnt = 0
     while min_size < least_samples:
         if try_cnt > dirichlet_try_cnt:
-            print("alpha("+str(alpha)+") is too small, no solution")
+            print("alpha(" + str(alpha) + ") is too small, no solution")
             break
 
         client_indices = [[] for _ in range(num_clients)]
@@ -244,10 +259,17 @@ def dirichlet_partitioner(data, num_clients, alpha, least_samples, dirichlet_try
             np.random.shuffle(idx_k)
             proportions = np.random.dirichlet(np.repeat(alpha, num_clients))
             proportions = np.array(
-                [p * (len(idx_j) < N / num_clients) for p, idx_j in zip(proportions, client_indices)])
+                [
+                    p * (len(idx_j) < N / num_clients)
+                    for p, idx_j in zip(proportions, client_indices)
+                ]
+            )
             proportions = proportions / proportions.sum()
             proportions = (np.cumsum(proportions) * len(idx_k)).astype(int)[:-1]
-            client_indices = [idx_j + idx.tolist() for idx_j, idx in zip(client_indices, np.split(idx_k, proportions))]
+            client_indices = [
+                idx_j + idx.tolist()
+                for idx_j, idx in zip(client_indices, np.split(idx_k, proportions))
+            ]
             min_size = min([len(idx_j) for idx_j in client_indices])
         try_cnt += 1
 
@@ -255,25 +277,31 @@ def dirichlet_partitioner(data, num_clients, alpha, least_samples, dirichlet_try
     for nodes in client_indices:
         list.sort(nodes)
         node_map = {node: i for i, node in enumerate(nodes)}
-        
+
         sub_edge_index = []
         for i in range(data.edge_index.size(1)):
-            if data.edge_index[0, i].item() in node_map and data.edge_index[1, i].item() in node_map:
-                sub_edge_index.append([node_map[data.edge_index[0, i].item()], node_map[data.edge_index[1, i].item()]])
+            if (
+                data.edge_index[0, i].item() in node_map
+                and data.edge_index[1, i].item() in node_map
+            ):
+                sub_edge_index.append(
+                    [
+                        node_map[data.edge_index[0, i].item()],
+                        node_map[data.edge_index[1, i].item()],
+                    ]
+                )
         sub_edge_index = torch.tensor(sub_edge_index, dtype=torch.long).t().contiguous()
-
 
         sub_x = data.x[nodes]
         sub_y = data.y[nodes]
 
         sub_data = Data(x=sub_x, edge_index=sub_edge_index, y=sub_y)
 
-
-
         clients_data.append(sub_data)
 
     num_classes = len(unique_labels)
     import matplotlib.pyplot as plt
+
     label_distribution = [[] for _ in range(num_classes)]
     for cid, client_data in enumerate(clients_data):
         for label in client_data.y:
@@ -284,5 +312,3 @@ def dirichlet_partitioner(data, num_clients, alpha, least_samples, dirichlet_try
     plt.show()
 
     return client_indices
-
-
