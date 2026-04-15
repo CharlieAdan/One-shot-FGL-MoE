@@ -42,6 +42,22 @@ Federated Graph Learning (FGL) proposes an effective approach to collaboratively
 不上传到全局
 只留在本地用
 
+## 私有残差版 MoE
+
+当前 Case B 已改成更适合 one-shot FGL 的私有残差方案：
+
+- `shared experts` 继续负责可迁移的通用结构。
+- `private expert` 改成更小的残差分支，只学习共享模型拟合不了的残差。
+- `private gate` 由共享输出的不确定性特征驱动，而不是直接看 embedding。
+- 训练采用两阶段：先训 shared，再冻结 shared 只训 private。
+- 可用 `--private_expert_enabled 0/1` 切换 shared-only 和 private-enabled 两种模式，方便做消融对比。
+
+关键日志与导出项：
+
+- 训练/评估日志会打印 `client_mean_private_usage`。
+- Case B 评估会导出 `private_usage`、`tail_mean_private_usage`、`head_mean_private_usage`、`heterogeneity_private_corr`。
+- 结果文件仍然包括 `learned_case_b_eval_summary.json`、`learned_case_b_eval_full.json`、`learned_case_b_client_metrics.csv`、`learned_case_b_routing_matrix.csv`。
+
 ## Case B 一键入口
 
 Case B 的目标是验证“共享专家复用 + 私有残差个性化”是否同时提升平均性能与尾部客户端表现。

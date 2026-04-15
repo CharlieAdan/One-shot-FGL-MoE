@@ -79,6 +79,22 @@ class LightweightExpert(nn.Module):
         return self.up(h) + self.bias
 
 
+class ResidualPrivateExpert(nn.Module):
+    """Smaller private residual expert used only on the client."""
+
+    def __init__(self, in_dim, out_dim, rank, dropout):
+        super(ResidualPrivateExpert, self).__init__()
+        self.dropout = nn.Dropout(dropout)
+        self.down = nn.Linear(in_dim, rank, bias=False)
+        self.up = nn.Linear(rank, out_dim, bias=False)
+        self.bias = nn.Parameter(torch.zeros(out_dim))
+
+    def forward(self, x):
+        h = self.dropout(x)
+        h = F.relu(self.down(h))
+        return self.up(h) + self.bias
+
+
 # 根据输入特征 输出每个专家的选择概率
 # router 学的是“这个样本该交给哪些专家” prior 是从服务器专家库学到的全局偏好； temperature 越小，选择越“硬”。
 class ExpertRouter(nn.Module):
@@ -384,14 +400,21 @@ class GHOSTServer(BaseServer):
         mean_loss = float(sum(client_losses) / len(client_losses))
         mean_acc = float(sum(client_accs) / len(client_accs))
         worst_acc = float(min(client_accs))
+        mean_private_usage = float(
+            np.mean([float(r.get("private_usage", 0.0)) for r in client_reports])
+        )
 
         print("client_mean_test_loss : " + format(mean_loss, ".4f"))
         print("client_mean_test_acc : " + format(mean_acc, ".4f"))
         print("client_worst_test_acc : " + format(worst_acc, ".4f"))
+        print("client_mean_private_usage : " + format(mean_private_usage, ".4f"))
 
         self.logger.write_client_mean_test_loss(mean_loss)
         self.logger.write_client_mean_test_acc(mean_acc)
         self.logger.write_client_worst_test_acc(worst_acc)
+        self.logger.write_message(
+            "client_mean_private_usage : " + format(mean_private_usage, ".4f")
+        )
 
         if self.case_b_evaluator is not None:
             metrics_b = self.case_b_evaluator.evaluate_and_export(
@@ -484,7 +507,18 @@ class GHOSTClient(BaseClient):
             getattr(args, "router_supervision_mode", "kl")
         ).lower()
         self.expert_anchor_weight = float(getattr(args, "expert_anchor_weight", 0.1))
+        self.private_expert_enabled = int(getattr(args, "private_expert_enabled", 1)) == 1
         self.private_gate_enabled = int(getattr(args, "private_gate_enabled", 1)) == 1
+        self.private_gate_hidden = int(getattr(args, "private_gate_hidden", 8))
+        self.private_gate_l1_weight = float(getattr(args, "private_gate_l1_weight", 5e-4))
+        self.private_shared_warmup_ratio = float(
+            np.clip(getattr(args, "private_shared_warmup_ratio", 0.7), 0.0, 0.95)
+        )
+        self.private_lr_multiplier = float(getattr(args, "private_lr_multiplier", 0.5))
+        self.private_weight_decay_multiplier = float(
+            getattr(args, "private_weight_decay_multiplier", 3.0)
+        )
+        self.private_expert_rank = int(getattr(args, "private_expert_rank", 8))
         self.local_step = 0
         self.total_local_steps = max(1, int(args.num_rounds) * int(args.T_L))
         self.cached_node_soft_matrix = None
@@ -501,25 +535,49 @@ class GHOSTClient(BaseClient):
                 for _ in range(self.num_shared_experts)
             ]
         )
-        self.private_expert = LightweightExpert(
-            hidden_dim, self.num_classes, rank=rank, dropout=args.expert_dropout
-        ).to(self.device)
-        if self.private_gate_enabled:
-            self.private_gate = nn.Linear(hidden_dim, 1).to(self.device)
+        if self.private_expert_enabled:
+            private_rank = max(4, min(hidden_dim, int(self.private_expert_rank)))
+            self.private_expert = ResidualPrivateExpert(
+                hidden_dim,
+                self.num_classes,
+                rank=private_rank,
+                dropout=min(0.5, float(args.expert_dropout) + 0.1),
+            ).to(self.device)
+            if self.private_gate_enabled:
+                self.private_gate = nn.Sequential(
+                    nn.Linear(3, self.private_gate_hidden),
+                    nn.ReLU(),
+                    nn.Linear(self.private_gate_hidden, 1),
+                ).to(self.device)
+            else:
+                self.private_gate = None
         else:
+            self.private_expert = None
             self.private_gate = None
         self.router = ExpertRouter(hidden_dim, self.num_shared_experts).to(self.device)
 
-        expert_params = (
+        shared_expert_params = (
             list(self.shared_experts.parameters())
-            + list(self.private_expert.parameters())
             + list(self.router.parameters())
         )
+        private_expert_params = []
+        if self.private_expert is not None:
+            private_expert_params = list(self.private_expert.parameters())
         if self.private_gate is not None:
-            expert_params += list(self.private_gate.parameters())
-        self.expert_optimizer = torch.optim.Adam(
-            expert_params, lr=args.learning_rate, weight_decay=args.weight_decay
+            private_expert_params += list(self.private_gate.parameters())
+
+        self.shared_expert_optimizer = torch.optim.Adam(
+            shared_expert_params,
+            lr=args.learning_rate,
+            weight_decay=args.weight_decay,
         )
+        self.private_expert_optimizer = None
+        if len(private_expert_params) > 0:
+            self.private_expert_optimizer = torch.optim.Adam(
+                private_expert_params,
+                lr=args.learning_rate * max(self.private_lr_multiplier, 1e-4),
+                weight_decay=args.weight_decay * max(self.private_weight_decay_multiplier, 1.0),
+            )
 
         self.routing_prior = (
             torch.ones(self.num_shared_experts, device=self.device)
@@ -683,6 +741,11 @@ class GHOSTClient(BaseClient):
             return 0
         return fixed_topk
 
+    def _current_private_phase(self):
+        if not self.private_expert_enabled:
+            return 0
+        return 0 if self._schedule_progress() < self.private_shared_warmup_ratio else 1
+
     def _route(self, emb, use_prior=True, temperature=None):
         prior = None
         if use_prior:
@@ -706,22 +769,50 @@ class GHOSTClient(BaseClient):
             probs = masked / masked.sum(dim=1, keepdim=True).clamp_min(1e-8)
         return probs
 
-    # 对所有共享专家做embedding的预测  根据路由权重加权求和得到共享专家的输出  再和私有专家的输出按权重融合得到最终的logits
-    def _moe_logits(self, emb, probs):
+    def _shared_logits(self, emb, probs):
         expert_logits = [expert(emb) for expert in self.shared_experts]
         expert_logits = torch.stack(expert_logits, dim=1)
         shared_logits = (probs.unsqueeze(-1) * expert_logits).sum(dim=1)
+        return shared_logits, expert_logits
+
+    def _gate_features(self, shared_logits):
+        shared_probs = F.softmax(shared_logits, dim=1)
+        entropy = -torch.sum(
+            shared_probs * torch.log(shared_probs.clamp_min(1e-8)), dim=1
+        )
+        entropy = entropy / max(np.log(max(self.num_classes, 2)), 1e-8)
+        top2 = torch.topk(shared_probs, k=min(2, shared_probs.shape[1]), dim=1).values
+        if top2.shape[1] == 1:
+            margin = top2[:, 0]
+        else:
+            margin = top2[:, 0] - top2[:, 1]
+        confidence_gap = 1.0 - top2[:, 0]
+        return torch.stack([entropy, confidence_gap, 1.0 - margin], dim=1)
+
+    def _private_gate_value(self, shared_logits):
+        if self.private_gate is None:
+            return None
+        gate_input = self._gate_features(shared_logits.detach())
+        gate = torch.sigmoid(self.private_gate(gate_input)).squeeze(-1)
+        return gate
+
+    # 对所有共享专家做embedding的预测  根据路由权重加权求和得到共享专家的输出  再和私有专家的输出按权重融合得到最终的logits
+    def _moe_logits(self, emb, probs):
+        shared_logits, expert_logits = self._shared_logits(emb, probs)
+        if not self.private_expert_enabled:
+            return shared_logits, expert_logits
+
         private_logits = self.private_expert(emb)
         if self.private_gate is not None:
-            gate = torch.sigmoid(self.private_gate(emb))
-            logits = (1.0 - gate) * shared_logits + gate * private_logits
+            gate = self._private_gate_value(shared_logits)
+            logits = shared_logits + gate.unsqueeze(-1) * self.private_weight * private_logits
         else:
-            logits = (
-                1.0 - self.private_weight
-            ) * shared_logits + self.private_weight * private_logits
+            logits = shared_logits + self.private_weight * private_logits
         return logits, expert_logits
 
     def _estimate_private_usage(self, emb, mask=None):
+        if not self.private_expert_enabled:
+            return 0.0
         if mask is None:
             mask = torch.ones(
                 emb.shape[0], dtype=torch.bool, device=emb.device
@@ -730,7 +821,9 @@ class GHOSTClient(BaseClient):
             return 0.0
         if self.private_gate is None:
             return float(self.private_weight)
-        gate = torch.sigmoid(self.private_gate(emb[mask]))
+        probs = self._route(emb, use_prior=False)
+        shared_logits, _ = self._shared_logits(emb, probs)
+        gate = self._private_gate_value(shared_logits[mask])
         return float(gate.mean().item())
 
     def train(self):
@@ -746,11 +839,69 @@ class GHOSTClient(BaseClient):
         emb = emb.detach()
         train_mask = self._get_mask(split="train")
         probs = self._route(emb, use_prior=True)
-        logits, _ = self._moe_logits(emb, probs)
+        shared_logits, expert_logits = self._shared_logits(emb, probs)
+        if not self.private_expert_enabled:
+            self.shared_expert_optimizer.zero_grad()
+            log_probs = F.log_softmax(shared_logits, dim=1)
+            loss_cls = F.nll_loss(log_probs[train_mask], self.data.y[train_mask])
+            ent_weight, bal_weight = self._current_regularization_weights()
+            entropy = (
+                -(probs[train_mask] * torch.log(probs[train_mask].clamp_min(1e-8)))
+                .sum(dim=1)
+                .mean()
+            )
+            expert_load = probs[train_mask].mean(dim=0)
+            target = torch.ones_like(expert_load) / self.num_shared_experts
+            balance = ((expert_load - target) ** 2).sum()
 
-        self.expert_optimizer.zero_grad()
-        log_probs = F.log_softmax(logits, dim=1)
-        loss_cls = F.nll_loss(log_probs[train_mask], self.data.y[train_mask])
+            router_target, mech_matrix = self._get_router_supervision(train_mask)
+            if router_target is not None:
+                route_mean = probs[train_mask].mean(dim=0).clamp_min(1e-8)
+                log_route = torch.log(route_mean)
+                if self.router_supervision_mode == "ce":
+                    loss_route_sup = -(router_target * log_route).sum()
+                else:
+                    loss_route_sup = F.kl_div(
+                        log_route, router_target, reduction="sum", log_target=False
+                    )
+            else:
+                loss_route_sup = torch.tensor(0.0, device=self.device)
+
+            protos = self._compute_expert_prototypes(emb, probs, train_mask)
+            protos = F.normalize(protos, p=2, dim=1)
+            sim_mat = torch.matmul(protos, protos.t())
+            eye = torch.eye(sim_mat.shape[0], device=sim_mat.device, dtype=torch.bool)
+            off_diag = sim_mat[~eye]
+            if off_diag.numel() > 0:
+                loss_decorr = torch.relu(off_diag - self.expert_decorr_margin).mean()
+            else:
+                loss_decorr = torch.tensor(0.0, device=sim_mat.device)
+
+            if mech_matrix is not None:
+                mech_protos = self._compute_mechanism_prototypes(
+                    emb, mech_matrix, train_mask
+                )
+                mech_protos = F.normalize(mech_protos, p=2, dim=1)
+                k = min(protos.shape[0], mech_protos.shape[0])
+                anchor_cos = F.cosine_similarity(protos[:k], mech_protos[:k], dim=1)
+                loss_anchor = (1.0 - anchor_cos).mean()
+            else:
+                loss_anchor = torch.tensor(0.0, device=self.device)
+
+            loss_shared = (
+                loss_cls
+                + ent_weight * entropy
+                + bal_weight * balance
+                + self.router_supervision_weight * loss_route_sup
+                + self.expert_anchor_weight * loss_anchor
+                + self.expert_decorr_weight * loss_decorr
+            )
+            loss_shared.backward()
+            self.shared_expert_optimizer.step()
+            self.local_step += 1
+            return float(base_loss + loss_shared.item())
+
+        phase = self._current_private_phase()
 
         entropy = (
             -(probs[train_mask] * torch.log(probs[train_mask].clamp_min(1e-8)))
@@ -797,19 +948,43 @@ class GHOSTClient(BaseClient):
 
         ent_weight, bal_weight = self._current_regularization_weights()
 
-        loss_moe = (
-            loss_cls
-            + ent_weight * entropy
-            + bal_weight * balance
-            + self.router_supervision_weight * loss_route_sup
-            + self.expert_anchor_weight * loss_anchor
-            + self.expert_decorr_weight * loss_decorr
-        )
-        loss_moe.backward()
-        self.expert_optimizer.step()
+        if phase == 0:
+            self.shared_expert_optimizer.zero_grad()
+            log_probs = F.log_softmax(shared_logits, dim=1)
+            loss_cls = F.nll_loss(log_probs[train_mask], self.data.y[train_mask])
+            loss_shared = (
+                loss_cls
+                + ent_weight * entropy
+                + bal_weight * balance
+                + self.router_supervision_weight * loss_route_sup
+                + self.expert_anchor_weight * loss_anchor
+                + self.expert_decorr_weight * loss_decorr
+            )
+            loss_shared.backward()
+            self.shared_expert_optimizer.step()
+            self.local_step += 1
+            return float(base_loss + loss_shared.item())
+
+        self.private_expert_optimizer.zero_grad()
+        gate = self._private_gate_value(shared_logits)
+        if gate is None:
+            gate = torch.full(
+                (shared_logits.shape[0],),
+                float(self.private_weight),
+                device=shared_logits.device,
+                dtype=shared_logits.dtype,
+            )
+        private_logits = self.private_expert(emb)
+        logits = shared_logits.detach() + gate.unsqueeze(-1) * self.private_weight * private_logits
+        log_probs = F.log_softmax(logits, dim=1)
+        loss_cls = F.nll_loss(log_probs[train_mask], self.data.y[train_mask])
+        gate_l1 = gate.mean()
+        loss_private = loss_cls + self.private_gate_l1_weight * gate_l1
+        loss_private.backward()
+        self.private_expert_optimizer.step()
         self.local_step += 1
 
-        return float(base_loss + loss_moe.item())
+        return float(base_loss + loss_private.item())
 
     def _compute_expert_prototypes(self, emb, probs, mask):
         emb_mask = emb[mask]
