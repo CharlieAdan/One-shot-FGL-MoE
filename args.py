@@ -3,6 +3,15 @@ import os
 
 parser = argparse.ArgumentParser()
 
+
+def _parse_optional_path(value):
+    if value is None:
+        return None
+    value = str(value).strip()
+    if value.lower() in {"", "none", "null", "disable", "disabled"}:
+        return None
+    return os.path.abspath(os.path.expanduser(value))
+
 parser.add_argument("--dataset", type=str, default="cora")
 current_path = os.path.abspath(__file__)
 dataset_path = os.path.join(os.path.dirname(current_path), "datasets")
@@ -10,42 +19,17 @@ root_dir = os.path.join(dataset_path, "raw_data")
 if not os.path.exists(root_dir):
     os.makedirs(root_dir)
 parser.add_argument("--dataset_dir", type=str, default=root_dir)
-parser.add_argument("--case_data_dir", type=str, default=None)
-parser.add_argument("--auto_build_case_data", action="store_true")
-parser.add_argument("--case_build_force", action="store_true")
-parser.add_argument("--case_a_base_dataset", type=str, default="cora")
-parser.add_argument("--case_b_base_dataset", type=str, default="texas")
-parser.add_argument("--case_mechanism_alpha", type=float, default=0.2)
-parser.add_argument("--case_a_mix_sharpen", type=float, default=0.6)
-parser.add_argument("--case_a_min_dominance", type=float, default=0.55)
-parser.add_argument("--case_a_balance_dominant", type=int, default=1)
-parser.add_argument("--case_a_balance_strength", type=float, default=0.5)
+default_case_eval_dir = os.path.join(root_dir, "case_b_eval")
+parser.add_argument(
+    "--case_eval_dir",
+    type=_parse_optional_path,
+    default=default_case_eval_dir,
+)
+parser.add_argument("--case_b_base_dataset", type=str, default="cora")
+parser.add_argument("--case_b_tail_ratio", type=float, default=0.2)
 parser.add_argument("--case_num_families", type=int, default=3)
 parser.add_argument("--case_feature_noise", type=float, default=0.2)
 parser.add_argument("--case_topology_rewire", type=float, default=0.2)
-parser.add_argument("--case_a_generation_mode", type=str, default="node_allocation")
-parser.add_argument("--case_a_fully_synthetic", action="store_true")
-parser.add_argument("--case_a_synthetic_graph_model", type=str, default="sbm")
-parser.add_argument("--case_a_synthetic_num_nodes", type=int, default=2400)
-parser.add_argument("--case_a_synthetic_num_classes", type=int, default=7)
-parser.add_argument("--case_a_synthetic_feature_dim", type=int, default=128)
-parser.add_argument("--case_a_synthetic_num_communities", type=int, default=4)
-parser.add_argument("--case_a_synthetic_avg_degree", type=float, default=8.0)
-parser.add_argument("--case_a_synthetic_homophily", type=float, default=0.8)
-parser.add_argument("--case_a_synthetic_feature_noise", type=float, default=0.25)
-parser.add_argument("--case_a_synthetic_latent_strength", type=float, default=0.8)
-parser.add_argument("--case_a_synthetic_clients_per_mechanism", type=int, default=4)
-parser.add_argument("--case_a_quality_min_score", type=float, default=0.6)
-parser.add_argument("--case_a_quality_max_retries", type=int, default=6)
-parser.add_argument("--case_boundary_quantile", type=float, default=0.75)
-parser.add_argument("--case_heterophily_quantile", type=float, default=0.75)
-parser.add_argument("--case_feature_community_quantile", type=float, default=0.65)
-parser.add_argument("--case_community_fill_cap_ratio", type=float, default=1.0)
-parser.add_argument("--case_allow_uneven_client_size", type=int, default=1)
-parser.add_argument("--case_min_nodes_per_client", type=int, default=50)
-parser.add_argument("--case_max_nodes_per_client_ratio", type=float, default=1.8)
-parser.add_argument("--case_size_dirichlet_alpha", type=float, default=0.8)
-parser.add_argument("--case_feature_kmeans_clusters", type=int, default=4)
 
 log_path = os.path.join(os.path.dirname(current_path), "logs")
 if not os.path.exists(log_path):
@@ -137,6 +121,8 @@ parser.add_argument("--dirichlet_alpha", type=float, default=0.05)
 parser.add_argument("--least_samples", type=int, default=5)
 # 最大划分重试次数
 parser.add_argument("--dirichlet_try_cnt", type=int, default=10000)
+parser.add_argument("--plot_client_label_hist", type=int, default=1)
+parser.add_argument("--print_client_subgraph_stats", type=int, default=1)
 
 
 args = parser.parse_args()

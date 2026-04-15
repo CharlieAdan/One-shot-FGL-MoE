@@ -3,7 +3,8 @@ import importlib
 
 
 def get_all_algorithms():
-    return [model.split('.')[0] for model in os.listdir('algorithm')
+    dir_path = os.path.dirname(os.path.realpath(__file__))
+    return [model.split('.')[0] for model in os.listdir(dir_path)
             if not model.find('__') > -1 and 'py' in model]
 
 

@@ -8,8 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from algorithm.Base import BaseClient, BaseServer
-from datasets.synthetic_node_scorer import generate_synthetic_node_scores
-from utils.case_eval import CaseAEvaluator
+from utils.case_eval_b import CaseBEvaluator
 
 
 # 安全取参数快照
@@ -245,16 +244,21 @@ class GHOSTServer(BaseServer):
                 int(getattr(args, "bank_weight_log_compress", 1)) == 1
             ),
         )
-        self.case_a_evaluator = None
+        self.case_b_evaluator = None
         case_eval_dir = getattr(args, "case_eval_dir", None)
         trace_base = case_eval_dir if case_eval_dir is not None else args.logs_dir
         self.matrix_trace_dir = os.path.join(trace_base, "matrix_trace_json")
         self.trace_round = 0
         self._client_after_receive_cache = {}
+        self._last_uploads = []
         if case_eval_dir is not None:
-            evaluator = CaseAEvaluator(case_eval_dir, logger=logger)
-            if evaluator.is_ready():
-                self.case_a_evaluator = evaluator
+            evaluator_b = CaseBEvaluator(
+                case_eval_dir,
+                logger=logger,
+                tail_ratio=float(getattr(args, "case_b_tail_ratio", 0.2)),
+            )
+            if evaluator_b.is_ready():
+                self.case_b_evaluator = evaluator_b
 
     def communicate(self):
         payload = self.bank.export_payload()
@@ -297,6 +301,8 @@ class GHOSTServer(BaseServer):
             weight = float(package["num_samples"]) * float(package["global_confidence"])
             encoder_state_items.append((max(weight, 1e-6), package["encoder_state"]))
 
+        self._last_uploads = uploads
+
         if len(encoder_state_items) > 0:
             avg_encoder = _weighted_average_state_dict(encoder_state_items)
             self.model.load_state_dict(avg_encoder, strict=False)
@@ -329,35 +335,6 @@ class GHOSTServer(BaseServer):
             "cluster_member_meta": self.bank.cluster_member_meta,
         }
 
-        if self.case_a_evaluator is not None:
-            metrics = self.case_a_evaluator.evaluate_and_export(uploads, self.bank)
-            if metrics is not None:
-                server_stage["case_a_eval"] = metrics.get("case_matrices", {})
-                print(
-                    "case_a_eval aligned_abs_pearson : "
-                    + format(metrics["aligned_abs_pearson"], ".4f")
-                )
-                print(
-                    "case_a_eval aligned_signed_pearson : "
-                    + format(metrics["aligned_signed_pearson"], ".4f")
-                )
-                print(
-                    "case_a_eval positive_pair_ratio : "
-                    + format(metrics["positive_pair_ratio"], ".4f")
-                )
-                print(
-                    "case_a_eval routing_aligned_acc : "
-                    + format(metrics["routing_aligned_acc"], ".4f")
-                )
-                print(
-                    "case_a_eval cluster_purity : "
-                    + format(metrics["cluster_purity"], ".4f")
-                )
-                print(
-                    "case_a_eval cluster_matching_acc : "
-                    + format(metrics["cluster_matching_acc"], ".4f")
-                )
-
         round_tag = f"round_{self.trace_round:03d}"
         _dump_json(
             os.path.join(self.matrix_trace_dir, f"client_local_{round_tag}.json"),
@@ -385,19 +362,21 @@ class GHOSTServer(BaseServer):
                 "clients": after_receive_stage,
             },
         )
-        self.logger.write_message(
-            "case_a_eval matrix_trace_dir : " + self.matrix_trace_dir
-        )
+        self.logger.write_message("case_b_eval matrix_trace_dir : " + self.matrix_trace_dir)
 
     def global_evaluate(self):
         client_losses = []
         client_accs = []
-        for client in self.clients:
+        client_reports = []
+        for cid, client in enumerate(self.clients):
             result = client.evaluate(split="test")
             if result is None:
                 continue
             client_losses.append(result["loss"])
             client_accs.append(result["acc"])
+            result_with_id = dict(result)
+            result_with_id["client_id"] = int(cid)
+            client_reports.append(result_with_id)
 
         if len(client_accs) == 0:
             return super(GHOSTServer, self).global_evaluate()
@@ -413,6 +392,30 @@ class GHOSTServer(BaseServer):
         self.logger.write_client_mean_test_loss(mean_loss)
         self.logger.write_client_mean_test_acc(mean_acc)
         self.logger.write_client_worst_test_acc(worst_acc)
+
+        if self.case_b_evaluator is not None:
+            metrics_b = self.case_b_evaluator.evaluate_and_export(
+                client_reports=client_reports,
+                uploads=self._last_uploads,
+                bank=self.bank,
+            )
+            if metrics_b is not None:
+                print(
+                    "case_b_eval tail_mean_acc : "
+                    + format(metrics_b["tail_mean_acc"], ".4f")
+                )
+                print(
+                    "case_b_eval tail_mean_private_usage : "
+                    + format(metrics_b["tail_mean_private_usage"], ".4f")
+                )
+                print(
+                    "case_b_eval family_reuse_gap_cosine : "
+                    + format(metrics_b["family_reuse_gap_cosine"], ".4f")
+                )
+                print(
+                    "case_b_eval cluster_family_purity : "
+                    + format(metrics_b["cluster_family_purity"], ".4f")
+                )
 
 
 class GHOSTClient(BaseClient):
@@ -583,29 +586,6 @@ class GHOSTClient(BaseClient):
         elif hasattr(self.data, "node_soft_matrix"):
             matrix = self.data.node_soft_matrix.detach().cpu().float()
 
-        if matrix is None:
-            try:
-                scores = generate_synthetic_node_scores(
-                    self.data,
-                    latent_strength=float(
-                        getattr(self.args, "case_a_synthetic_latent_strength", 0.8)
-                    ),
-                )
-                mat_np = np.stack(
-                    [
-                        scores["community"],
-                        scores["boundary"],
-                        scores["heterophily"],
-                        scores["feature_score"],
-                    ],
-                    axis=1,
-                )
-                mat_np = np.clip(mat_np, 0.0, None)
-                mat_np = mat_np / np.maximum(mat_np.sum(axis=1, keepdims=True), 1e-8)
-                matrix = torch.tensor(mat_np, dtype=torch.float32)
-            except Exception:
-                matrix = None
-
         if hasattr(self.data, "node_soft_target_recalc"):
             target = self.data.node_soft_target_recalc.detach().cpu().float().view(-1)
         elif hasattr(self.data, "node_soft_target"):
@@ -741,6 +721,18 @@ class GHOSTClient(BaseClient):
             ) * shared_logits + self.private_weight * private_logits
         return logits, expert_logits
 
+    def _estimate_private_usage(self, emb, mask=None):
+        if mask is None:
+            mask = torch.ones(
+                emb.shape[0], dtype=torch.bool, device=emb.device
+            )
+        if int(mask.sum().item()) <= 0:
+            return 0.0
+        if self.private_gate is None:
+            return float(self.private_weight)
+        gate = torch.sigmoid(self.private_gate(emb[mask]))
+        return float(gate.mean().item())
+
     def train(self):
         # 1) Shared encoder update (keeps compatibility with original backbone optimization)
         base_loss = super(GHOSTClient, self).train()
@@ -859,6 +851,7 @@ class GHOSTClient(BaseClient):
 
             exp_var = probs[mask].var(dim=0, unbiased=False)
             exp_confidence = (1.0 - exp_var).clamp(min=0.05, max=1.0).cpu()
+            private_usage_train = self._estimate_private_usage(emb, mask)
 
             node_soft_recalc_target, _ = self._get_router_supervision(mask)
             if node_soft_recalc_target is not None:
@@ -874,6 +867,7 @@ class GHOSTClient(BaseClient):
             "routing_signature": routing_signature,
             "expert_confidence": exp_confidence,
             "global_confidence": global_confidence,
+            "private_usage_train": float(private_usage_train),
         }
         if node_soft_recalc_target is not None:
             payload["node_soft_recalc_target"] = node_soft_recalc_target
@@ -968,9 +962,16 @@ class GHOSTClient(BaseClient):
             probs = self._route(emb, use_prior=True)
             logits, _ = self._moe_logits(emb, probs)
             log_probs = F.log_softmax(logits, dim=1)
+            routing_signature = probs[mask].mean(dim=0)
+            private_usage = self._estimate_private_usage(emb, mask)
 
             loss = F.nll_loss(log_probs[mask], self.data.y[mask]).item()
             pred = log_probs[mask].max(dim=1)[1]
             acc = pred.eq(self.data.y[mask]).sum().item() / mask.sum().item()
 
-        return {"loss": float(loss), "acc": float(acc)}
+        return {
+            "loss": float(loss),
+            "acc": float(acc),
+            "private_usage": float(private_usage),
+            "routing_signature": routing_signature.detach().cpu(),
+        }

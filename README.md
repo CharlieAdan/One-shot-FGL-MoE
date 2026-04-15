@@ -41,3 +41,40 @@ Federated Graph Learning (FGL) proposes an effective approach to collaboratively
 
 不上传到全局
 只留在本地用
+
+## Case B 一键入口
+
+Case B 的目标是验证“共享专家复用 + 私有残差个性化”是否同时提升平均性能与尾部客户端表现。
+
+当 `--case_eval_dir` 下存在 `case_b_client_family.json`（或该目录的 `metadata.json` 中 `"case": "B"`）时，训练结束后会自动导出 Case B 评估结果：
+
+- `learned_case_b_eval_summary.json`
+- `learned_case_b_eval_full.json`
+- `learned_case_b_client_metrics.csv`
+- `learned_case_b_routing_matrix.csv`
+
+推荐的 `case_b_client_family.json` 结构如下：
+
+```json
+{
+	"family_by_client": {
+		"0": "family_a",
+		"1": "family_a",
+		"2": "family_b"
+	},
+	"tail_clients": [2],
+	"heterogeneity_by_client": {
+		"0": 0.2,
+		"1": 0.3,
+		"2": 0.9
+	}
+}
+```
+
+其中：
+
+- `family_by_client` 用来评估“相似客户端是否共享同一批专家”；
+- `tail_clients` 用来评估“尾部客户端是否受益”；
+- `heterogeneity_by_client` 可选，用来分析“异质性与私有分支依赖度”的相关性。
+
+若未提供 `tail_clients`，系统会按 `--case_b_tail_ratio`（默认 0.2）自动将最低精度客户端划为尾部。

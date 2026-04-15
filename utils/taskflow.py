@@ -13,8 +13,8 @@ from datasets.processing import (
     split_train_val_test,
     split_train_val_test_inductive,
 )
-from utils.case_data import CaseDatasetBuilder, CaseDatasetLoader
 from utils.logger import DefaultLogger
+from utils.subgraph_evaluator import summarize_subgraph
 
 
 class TaskFlow:
@@ -46,39 +46,7 @@ class TaskFlow:
                 "Current TaskFlow rewrite only supports label_skew."
             )
 
-        case_loader = CaseDatasetLoader(self.args)
-        if case_loader.is_case_dataset():
-            if bool(getattr(self.args, "case_build_force", False)) and bool(
-                getattr(self.args, "auto_build_case_data", False)
-            ):
-                print("case_build_force enabled. Rebuilding case dataset...")
-                CaseDatasetBuilder(self.args).build_if_needed()
-
-            clients_data, case_info = case_loader.load()
-            if clients_data is None and bool(
-                getattr(self.args, "auto_build_case_data", False)
-            ):
-                print("Case shards not found. Auto building case dataset...")
-                builder = CaseDatasetBuilder(self.args)
-                builder.build_if_needed()
-                clients_data, case_info = case_loader.load()
-            if clients_data is not None:
-                print("Case dataset interface detected: " + self.args.dataset)
-                print("Case data directory: " + case_info["case_dir"])
-                self.args.case_eval_dir = case_info["case_dir"]
-                return self._build_from_client_shards(clients_data)
-            print(
-                "Case dataset interface kept but no shards found, fallback to standard dataset loader."
-            )
-
-        self.args.case_eval_dir = None
-
         return self._build_from_global_dataset()
-
-    def _update_algorithm_scales(self):
-        self.args.lambda_r = self.args.lambda_r * self.args.r_scale
-        self.args.lambda_n = self.args.lambda_n * self.args.n_scale
-        self.args.lambda_f = self.args.lambda_f * self.args.f_scale
 
     def _make_server_model(self, input_dim, out_dim):
         server_model = get_model(
@@ -153,27 +121,21 @@ class TaskFlow:
         merged.test_mask = torch.cat(test_mask_list, dim=0)
         return merged
 
-    def _build_from_client_shards(self, clients_data):
-        self.args.num_clients = len(clients_data)
-        input_dim = int(clients_data[0].x.shape[1])
-        labels = torch.cat([data.y for data in clients_data], dim=0)
-        out_dim = int(torch.unique(labels).numel())
-        self.args.num_classes = out_dim
-
-        self._update_algorithm_scales()
-        server_model = self._make_server_model(input_dim, out_dim)
-        clients = self._make_clients(clients_data, input_dim, out_dim)
-
-        server_data = self._merge_clients_as_eval_graph(clients_data)
-        server_data.to(self.device)
-        return get_server(
-            self.args.fed_algorithm,
-            self.args,
-            clients,
-            server_model,
-            server_data,
-            self.logger,
-        )
+    def _print_client_subgraph_summary(self, clients_data):
+        if not bool(getattr(self.args, "print_client_subgraph_stats", True)):
+            return
+        print("client subgraph summary:")
+        for cid, client_data in enumerate(clients_data):
+            stat = summarize_subgraph(client_data)
+            print(
+                "cid={} nodes={} edges={} avg_degree={:.2f} homophily={:.4f}".format(
+                    cid,
+                    stat["num_nodes"],
+                    stat["num_edges"],
+                    stat["avg_degree"],
+                    stat["homophily"],
+                )
+            )
 
     def _build_from_global_dataset(self):
         dataset = load_dataset(
@@ -184,7 +146,9 @@ class TaskFlow:
         input_dim = dataset.num_node_features
         out_dim = int(len(np.unique(dataset.y.tolist())))
         self.args.num_classes = out_dim
-        self._update_algorithm_scales()
+        self.args.lambda_r = self.args.lambda_r * self.args.r_scale
+        self.args.lambda_n = self.args.lambda_n * self.args.n_scale
+        self.args.lambda_f = self.args.lambda_f * self.args.f_scale
 
         server_model = self._make_server_model(input_dim, out_dim)
 
@@ -195,6 +159,7 @@ class TaskFlow:
                 self.args.dirichlet_alpha,
                 self.args.least_samples,
                 self.args.dirichlet_try_cnt,
+                plot_partition=bool(getattr(self.args, "plot_client_label_hist", True)),
             )
             clients_data = [
                 get_subgraph_by_node(dataset, clients_nodes[i])
@@ -204,6 +169,7 @@ class TaskFlow:
                 split_train_val_test(clients_data[i], self.args.train_val_test_split)
                 for i in range(len(clients_data))
             ]
+            self._print_client_subgraph_summary(clients_data)
             clients = self._make_clients(clients_data, input_dim, out_dim)
 
             server_nodes = []
@@ -239,6 +205,7 @@ class TaskFlow:
                 self.args.dirichlet_alpha,
                 self.args.least_samples,
                 self.args.dirichlet_try_cnt,
+                plot_partition=bool(getattr(self.args, "plot_client_label_hist", True)),
             )
             clients_data = [
                 get_subgraph_by_node(train_val_data, clients_nodes[i])
@@ -253,6 +220,8 @@ class TaskFlow:
                         self.args.train_val_test_split[1],
                     ],
                 )
+
+            self._print_client_subgraph_summary(clients_data)
 
             clients = self._make_clients(clients_data, input_dim, out_dim)
             test_data.to(self.device)
