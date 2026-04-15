@@ -267,6 +267,8 @@ class GHOSTServer(BaseServer):
         self.trace_round = 0
         self._client_after_receive_cache = {}
         self._last_uploads = []
+        self._pre_download_reports = {}
+        self._post_download_reports = {}
         if case_eval_dir is not None:
             evaluator_b = CaseBEvaluator(
                 case_eval_dir,
@@ -275,6 +277,48 @@ class GHOSTServer(BaseServer):
             )
             if evaluator_b.is_ready():
                 self.case_b_evaluator = evaluator_b
+
+    def _compute_data_heterogeneity_by_client(self, client_ids):
+        eps = 1e-8
+        cids = [int(cid) for cid in client_ids]
+        if len(cids) == 0:
+            return {}
+
+        num_classes = int(getattr(self.args, "num_classes", 0))
+        if num_classes <= 0:
+            num_classes = 1
+            for cid in cids:
+                y = self.clients[cid].data.y
+                if y.numel() > 0:
+                    num_classes = max(num_classes, int(y.max().item()) + 1)
+
+        counts_by_client = {}
+        global_counts = np.zeros((num_classes,), dtype=np.float64)
+        for cid in cids:
+            data = self.clients[cid].data
+            if hasattr(data, "train_mask") and int(data.train_mask.sum().item()) > 0:
+                y_np = data.y[data.train_mask].detach().cpu().numpy().astype(np.int64)
+            else:
+                y_np = data.y.detach().cpu().numpy().astype(np.int64)
+
+            counts = np.bincount(y_np, minlength=num_classes).astype(np.float64)
+            counts_by_client[cid] = counts
+            global_counts += counts
+
+        global_dist = (global_counts + eps) / (
+            float(global_counts.sum()) + eps * float(num_classes)
+        )
+
+        hetero = {}
+        for cid in cids:
+            counts = counts_by_client[cid]
+            p = (counts + eps) / (float(counts.sum()) + eps * float(num_classes))
+            m = 0.5 * (p + global_dist)
+            js = 0.5 * np.sum(p * np.log(p / m)) + 0.5 * np.sum(
+                global_dist * np.log(global_dist / m)
+            )
+            hetero[cid] = float(js)
+        return hetero
 
     def communicate(self):
         payload = self.bank.export_payload()
@@ -295,6 +339,19 @@ class GHOSTServer(BaseServer):
         print("knowledge package integration...")
         self.logger.write_separator()
         self.logger.write_message("knowledge package integration...")
+
+        # Evaluate local models right after local training and before receiving
+        # the newly aggregated bank of this round.
+        pre_download_reports = {}
+        for cid in self.sampled_clients:
+            eval_out = self.clients[cid].evaluate(split="test")
+            if eval_out is None:
+                continue
+            pre_download_reports[int(cid)] = {
+                "loss": float(eval_out["loss"]),
+                "acc": float(eval_out["acc"]),
+                "private_usage": float(eval_out.get("private_usage", 0.0)),
+            }
 
         uploads = []
         local_stage = []
@@ -329,6 +386,89 @@ class GHOSTServer(BaseServer):
         )
         print("global expert bank size : " + str(num_bank_experts))
         self.logger.write_global_expert_bank_size(num_bank_experts)
+
+        # Apply the freshly aggregated bank to clients within this round so we
+        # can directly compare pre-download vs post-download behavior.
+        payload_new = self.bank.export_payload()
+        post_download_reports = {}
+        for cid in self.sampled_clients:
+            self.clients[cid].load_global_bank(payload_new)
+            eval_out = self.clients[cid].evaluate(split="test")
+            if eval_out is None:
+                continue
+            post_download_reports[int(cid)] = {
+                "loss": float(eval_out["loss"]),
+                "acc": float(eval_out["acc"]),
+                "private_usage": float(eval_out.get("private_usage", 0.0)),
+            }
+
+        self._pre_download_reports = pre_download_reports
+        self._post_download_reports = post_download_reports
+
+        shared_ids = sorted(
+            set(pre_download_reports.keys()) & set(post_download_reports.keys())
+        )
+        if len(shared_ids) > 0:
+            delta_acc = np.asarray(
+                [
+                    post_download_reports[cid]["acc"] - pre_download_reports[cid]["acc"]
+                    for cid in shared_ids
+                ],
+                dtype=np.float32,
+            )
+            print("post_download_delta_acc_mean : " + format(float(delta_acc.mean()), ".4f"))
+            self.logger.write_message(
+                "post_download_delta_acc_mean : " + format(float(delta_acc.mean()), ".4f")
+            )
+
+            hetero_map = self._compute_data_heterogeneity_by_client(shared_ids)
+
+            hetero_ids = [cid for cid in shared_ids if cid in hetero_map]
+            if len(hetero_ids) > 0:
+                hetero_scores = np.asarray([hetero_map[cid] for cid in hetero_ids], dtype=np.float32)
+                threshold = float(np.median(hetero_scores))
+                hard_ids = [cid for cid in hetero_ids if hetero_map[cid] >= threshold]
+                if len(hard_ids) > 0:
+                    hard_delta = np.asarray(
+                        [
+                            post_download_reports[cid]["acc"] - pre_download_reports[cid]["acc"]
+                            for cid in hard_ids
+                        ],
+                        dtype=np.float32,
+                    )
+                    print(
+                        "post_download_delta_acc_mean_heterogeneous : "
+                        + format(float(hard_delta.mean()), ".4f")
+                    )
+                    self.logger.write_message(
+                        "post_download_delta_acc_mean_heterogeneous : "
+                        + format(float(hard_delta.mean()), ".4f")
+                    )
+
+            compare_payload = {
+                "round": int(self.trace_round),
+                "pre_download": pre_download_reports,
+                "post_download": post_download_reports,
+                "delta_acc_by_client": {
+                    str(cid): float(
+                        post_download_reports[cid]["acc"] - pre_download_reports[cid]["acc"]
+                    )
+                    for cid in shared_ids
+                },
+                "heterogeneity_by_client": {
+                    str(cid): float(hetero_map[cid])
+                    for cid in shared_ids
+                    if cid in hetero_map
+                },
+                "heterogeneity_definition": "label_distribution_js_to_global_train_distribution",
+            }
+            _dump_json(
+                os.path.join(
+                    self.matrix_trace_dir,
+                    f"pre_post_download_eval_round_{self.trace_round:03d}.json",
+                ),
+                compare_payload,
+            )
 
         after_receive_stage = []
         for cid in self.sampled_clients:
