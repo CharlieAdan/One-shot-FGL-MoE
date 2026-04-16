@@ -28,6 +28,53 @@ def _cosine_similarity(a, b, eps=1e-8):
     return float(np.dot(a, b) / max(na * nb, eps))
 
 
+def _state_dict_to_vector(state_dict):
+    parts = []
+    for name in sorted(state_dict.keys()):
+        val = state_dict[name]
+        if hasattr(val, "detach"):
+            arr = val.detach().cpu().numpy()
+        else:
+            arr = np.asarray(val)
+        parts.append(np.asarray(arr, dtype=np.float32).reshape(-1))
+    if len(parts) == 0:
+        return np.zeros((1,), dtype=np.float32)
+    return np.concatenate(parts, axis=0)
+
+
+def _build_param_signature(upload):
+    exp_states = upload.get("expert_states", None)
+    routing_sig = upload.get("routing_signature", None)
+    if exp_states is None or routing_sig is None or len(exp_states) == 0:
+        return None
+
+    if hasattr(routing_sig, "detach"):
+        weights = routing_sig.detach().cpu().numpy().astype(np.float32).reshape(-1)
+    else:
+        weights = np.asarray(routing_sig, dtype=np.float32).reshape(-1)
+
+    exp_vecs = [_state_dict_to_vector(s) for s in exp_states]
+    m = min(len(exp_vecs), int(weights.shape[0]))
+    if m <= 0:
+        return None
+
+    exp_vecs = exp_vecs[:m]
+    weights = weights[:m]
+    weights = np.clip(weights, 0.0, None)
+    denom = float(np.sum(weights))
+    if denom <= 1e-8:
+        weights = np.ones_like(weights, dtype=np.float32) / float(m)
+    else:
+        weights = weights / denom
+
+    # Weighted expert-parameter centroid. This is more stable than per-index
+    # comparison and remains meaningful when expert roles softly mix.
+    signature = np.zeros_like(exp_vecs[0], dtype=np.float32)
+    for w, v in zip(weights.tolist(), exp_vecs):
+        signature += float(w) * v
+    return signature
+
+
 class CaseBEvaluator:
     def __init__(self, case_dir, logger=None, tail_ratio=0.2):
         self.case_dir = case_dir
@@ -224,24 +271,47 @@ class CaseBEvaluator:
         # Pairwise reuse metrics.
         same_family_cos = []
         diff_family_cos = []
+        same_family_cos_routing = []
+        diff_family_cos_routing = []
         same_family_dom = []
         diff_family_dom = []
 
+        param_signature = {}
+        for cid in cids:
+            if cid in upload_by_cid:
+                sig = _build_param_signature(upload_by_cid[cid])
+                if sig is not None:
+                    param_signature[int(cid)] = sig
+
         for i in range(num_clients):
             for j in range(i + 1, num_clients):
-                sim = _cosine_similarity(routing_mat[i], routing_mat[j])
+                sim_routing = _cosine_similarity(routing_mat[i], routing_mat[j])
+                cid_i = int(cids[i])
+                cid_j = int(cids[j])
+                if cid_i in param_signature and cid_j in param_signature:
+                    sim = _cosine_similarity(param_signature[cid_i], param_signature[cid_j])
+                else:
+                    sim = sim_routing
                 same_dom = float(int(dominant_expert[i] == dominant_expert[j]))
-                fi = family_lookup[int(cids[i])]
-                fj = family_lookup[int(cids[j])]
+                fi = family_lookup[cid_i]
+                fj = family_lookup[cid_j]
                 if fi == fj:
                     same_family_cos.append(sim)
+                    same_family_cos_routing.append(sim_routing)
                     same_family_dom.append(same_dom)
                 else:
                     diff_family_cos.append(sim)
+                    diff_family_cos_routing.append(sim_routing)
                     diff_family_dom.append(same_dom)
 
         same_family_cos_mean = float(np.mean(same_family_cos)) if same_family_cos else 0.0
         diff_family_cos_mean = float(np.mean(diff_family_cos)) if diff_family_cos else 0.0
+        same_family_cos_mean_routing = (
+            float(np.mean(same_family_cos_routing)) if same_family_cos_routing else 0.0
+        )
+        diff_family_cos_mean_routing = (
+            float(np.mean(diff_family_cos_routing)) if diff_family_cos_routing else 0.0
+        )
         same_family_dom_mean = float(np.mean(same_family_dom)) if same_family_dom else 0.0
         diff_family_dom_mean = float(np.mean(diff_family_dom)) if diff_family_dom else 0.0
 
@@ -279,6 +349,11 @@ class CaseBEvaluator:
             "same_family_cosine_mean": same_family_cos_mean,
             "diff_family_cosine_mean": diff_family_cos_mean,
             "family_reuse_gap_cosine": same_family_cos_mean - diff_family_cos_mean,
+            "same_family_cosine_mean_routing": same_family_cos_mean_routing,
+            "diff_family_cosine_mean_routing": diff_family_cos_mean_routing,
+            "family_reuse_gap_cosine_routing": (
+                same_family_cos_mean_routing - diff_family_cos_mean_routing
+            ),
             "same_family_dominant_match": same_family_dom_mean,
             "diff_family_dominant_match": diff_family_dom_mean,
             "family_reuse_gap_dominant": same_family_dom_mean - diff_family_dom_mean,

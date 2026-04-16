@@ -114,7 +114,10 @@ class ExpertRouter(nn.Module):
 # 这里一个问题是它是将样本多、全局置信度高的客户端的路由权重更大
 class GlobalExpertBank:
     def __init__(
-        self, match_tau=0.75, max_bank_size=16, log_compress_sample_weight=True
+        self,
+        match_tau=0.75,
+        max_bank_size=16,
+        log_compress_sample_weight=True,
     ):
         self.match_tau = match_tau
         self.max_bank_size = max_bank_size
@@ -138,14 +141,9 @@ class GlobalExpertBank:
     def export_payload(self):
         return self._pack_payload()
 
-    def build(self, uploads):
-        if len(uploads) == 0:
-            self.cluster_member_meta = []
-            return
-
+    def _collect_items(self, uploads):
         expert_items = []
         routing_items = []
-
         for upload in uploads:
             num_samples = float(upload["num_samples"])
             sample_scale = (
@@ -177,9 +175,19 @@ class GlobalExpertBank:
                         "expert_idx": int(expert_idx),
                     }
                 )
+        return expert_items, routing_items
 
+    def _finalize_routing_prior(self, routing_items):
+        if len(routing_items) > 0:
+            self.routing_prior = _weighted_average_state_dict(
+                [(w, {"r": r}) for w, r in routing_items]
+            )["r"]
+            self.routing_prior = (
+                self.routing_prior / self.routing_prior.sum().clamp_min(1e-8)
+            )
+
+    def _build_by_cluster(self, expert_items):
         clusters = []
-        # 这里会用原型相似度去聚合专家
         for item in expert_items:
             best_id = -1
             best_sim = -1.0
@@ -219,27 +227,94 @@ class GlobalExpertBank:
                     "expert_idx": int(item["expert_idx"]),
                 }
             )
-        # 只保留权重最高的前几个
+
         clusters.sort(key=lambda x: x["total_weight"], reverse=True)
         clusters = clusters[: self.max_bank_size]
-
         if len(clusters) == 0:
             self.cluster_member_meta = []
+            self.prototypes = None
+            self.expert_states = []
             return
-        # 生成全局专家模型
+
         self.prototypes = torch.stack([c["prototype"].cpu() for c in clusters], dim=0)
         self.expert_states = [
             _weighted_average_state_dict(c["state_items"]) for c in clusters
         ]
         self.cluster_member_meta = [copy.deepcopy(c["members"]) for c in clusters]
 
-        if len(routing_items) > 0:
-            self.routing_prior = _weighted_average_state_dict(
-                [(w, {"r": r}) for w, r in routing_items]
-            )["r"]
-            self.routing_prior = (
-                self.routing_prior / self.routing_prior.sum().clamp_min(1e-8)
-            )
+    def _build_by_aligned_index(self, expert_items):
+        grouped = {}
+        for item in expert_items:
+            idx = int(item["expert_idx"])
+            grouped.setdefault(idx, []).append(item)
+
+        if len(grouped) == 0:
+            self.cluster_member_meta = []
+            self.prototypes = None
+            self.expert_states = []
+            return
+
+        ordered_idx = sorted(grouped.keys())[: self.max_bank_size]
+        prototypes = []
+        states = []
+        members = []
+        for idx in ordered_idx:
+            items = grouped[idx]
+            if len(items) >= 3:
+                # Keep consensus members only to avoid averaging in outlier experts.
+                proto_stack = torch.stack([it["prototype"] for it in items], dim=0)
+                weight_vec = torch.tensor(
+                    [max(float(it["weight"]), 1e-6) for it in items], dtype=torch.float32
+                )
+                weight_vec = weight_vec / weight_vec.sum().clamp_min(1e-8)
+                center = (proto_stack * weight_vec.unsqueeze(1)).sum(dim=0)
+                center = F.normalize(center, p=2, dim=0)
+
+                sim_vals = []
+                for it in items:
+                    sim_vals.append(_cosine_similarity(F.normalize(it["prototype"], p=2, dim=0), center))
+
+                sim_np = np.asarray(sim_vals, dtype=np.float32)
+                keep_count = max(2, int(np.ceil(0.67 * len(items))))
+                keep_order = np.argsort(sim_np)[::-1][:keep_count]
+                keep_set = {int(k) for k in keep_order.tolist()}
+                items = [it for i, it in enumerate(items) if i in keep_set]
+
+            total_w = float(sum(float(it["weight"]) for it in items))
+            if total_w <= 1e-8:
+                total_w = float(len(items))
+
+            proto = None
+            state_items = []
+            member_list = []
+            for it in items:
+                w = float(it["weight"]) / total_w
+                piece = it["prototype"] * w
+                proto = piece if proto is None else (proto + piece)
+                state_items.append((max(float(it["weight"]), 1e-6), it["state"]))
+                member_list.append(
+                    {
+                        "client_id": int(it["client_id"]),
+                        "expert_idx": int(it["expert_idx"]),
+                    }
+                )
+
+            prototypes.append(proto.cpu())
+            states.append(_weighted_average_state_dict(state_items))
+            members.append(member_list)
+
+        self.prototypes = torch.stack(prototypes, dim=0)
+        self.expert_states = states
+        self.cluster_member_meta = members
+
+    def build(self, uploads):
+        if len(uploads) == 0:
+            self.cluster_member_meta = []
+            return
+
+        expert_items, routing_items = self._collect_items(uploads)
+        self._build_by_aligned_index(expert_items)
+        self._finalize_routing_prior(routing_items)
 
 
 class GHOSTServer(BaseServer):
@@ -391,8 +466,12 @@ class GHOSTServer(BaseServer):
         # can directly compare pre-download vs post-download behavior.
         payload_new = self.bank.export_payload()
         post_download_reports = {}
+        download_debug_rows = []
         for cid in self.sampled_clients:
-            self.clients[cid].load_global_bank(payload_new)
+            debug_row = self.clients[cid].load_global_bank(payload_new)
+            if isinstance(debug_row, dict):
+                debug_row["client_id"] = int(cid)
+                download_debug_rows.append(debug_row)
             eval_out = self.clients[cid].evaluate(split="test")
             if eval_out is None:
                 continue
@@ -401,6 +480,40 @@ class GHOSTServer(BaseServer):
                 "acc": float(eval_out["acc"]),
                 "private_usage": float(eval_out.get("private_usage", 0.0)),
             }
+
+        if len(download_debug_rows) > 0:
+            accepted_flags = [bool(r.get("accepted", True)) for r in download_debug_rows]
+            accepted_ratio = float(np.mean(np.asarray(accepted_flags, dtype=np.float32)))
+            mean_applied = float(
+                np.mean(
+                    np.asarray(
+                        [float(r.get("applied_experts", 0.0)) for r in download_debug_rows],
+                        dtype=np.float32,
+                    )
+                )
+            )
+            mean_best_sim = float(
+                np.mean(
+                    np.asarray(
+                        [float(r.get("mean_best_sim", 0.0)) for r in download_debug_rows],
+                        dtype=np.float32,
+                    )
+                )
+            )
+            print(
+                "download_accept_ratio : " + format(accepted_ratio, ".4f")
+                + " | download_applied_experts_mean : "
+                + format(mean_applied, ".2f")
+                + " | download_mean_best_sim : "
+                + format(mean_best_sim, ".4f")
+            )
+            self.logger.write_message(
+                "download_accept_ratio : " + format(accepted_ratio, ".4f")
+                + " | download_applied_experts_mean : "
+                + format(mean_applied, ".2f")
+                + " | download_mean_best_sim : "
+                + format(mean_best_sim, ".4f")
+            )
 
         self._pre_download_reports = pre_download_reports
         self._post_download_reports = post_download_reports
@@ -667,14 +780,45 @@ class GHOSTClient(BaseClient):
         hidden_dim = self._infer_hidden_dim()
         rank = min(args.expert_rank, hidden_dim)
 
-        self.shared_experts = nn.ModuleList(
-            [
-                LightweightExpert(
-                    hidden_dim, self.num_classes, rank=rank, dropout=args.expert_dropout
-                ).to(self.device)
-                for _ in range(self.num_shared_experts)
-            ]
+        # Semantic-basis preset for shared experts (supports any num_shared_experts).
+        num_semantic_bases = 4
+        semantic_gen = torch.Generator(device="cpu")
+        semantic_gen.manual_seed(42)
+
+        expert_coeffs = torch.rand(
+            (self.num_shared_experts, num_semantic_bases),
+            generator=semantic_gen,
+            dtype=torch.float32,
         )
+        expert_coeffs = expert_coeffs / expert_coeffs.sum(dim=1, keepdim=True).clamp_min(1e-8)
+
+        base_projection = torch.randn(
+            (num_semantic_bases, hidden_dim),
+            generator=semantic_gen,
+            dtype=torch.float32,
+        )
+        base_projection = F.normalize(base_projection, p=2, dim=1)
+        semantic_vectors = torch.matmul(expert_coeffs, base_projection)
+        semantic_vectors = F.normalize(semantic_vectors, p=2, dim=1)
+
+        rank_profile = torch.linspace(0.5, 1.0, steps=rank, dtype=torch.float32).unsqueeze(1)
+
+        self.shared_experts = nn.ModuleList()
+        for expert_idx in range(self.num_shared_experts):
+            expert = LightweightExpert(
+                hidden_dim,
+                self.num_classes,
+                rank=rank,
+                dropout=args.expert_dropout,
+            ).to(self.device)
+            with torch.no_grad():
+                semantic_vec = semantic_vectors[expert_idx].to(self.device)
+                down_init = rank_profile.to(self.device) * semantic_vec.unsqueeze(0)
+                expert.down.weight.data.copy_(down_init * 0.01)
+                nn.init.normal_(expert.up.weight, mean=0.0, std=0.01)
+                expert.bias.data.zero_()
+            self.shared_experts.append(expert)
+
         if self.private_expert_enabled:
             private_rank = max(4, min(hidden_dim, int(self.private_expert_rank)))
             self.private_expert = ResidualPrivateExpert(
@@ -1222,7 +1366,19 @@ class GHOSTClient(BaseClient):
 
     def load_global_bank(self, payload):
         if payload is None:
-            return
+            return {"accepted": True, "reason": "empty_payload"}
+
+        # Validation split is preferred for safety checks.
+        eval_split = "val"
+        val_mask = self._get_mask(split="val")
+        if int(val_mask.sum().item()) <= 0:
+            eval_split = "train"
+
+        before_eval = self.evaluate(split=eval_split)
+        before_acc = None if before_eval is None else float(before_eval["acc"])
+
+        backup_states = [_clone_state_dict(expert) for expert in self.shared_experts]
+        backup_routing_prior = self.routing_prior.detach().clone()
 
         routing_prior = payload.get("routing_prior")
         if (
@@ -1235,7 +1391,7 @@ class GHOSTClient(BaseClient):
         bank_states = payload.get("bank_states")
         bank_prototypes = payload.get("bank_prototypes")
         if bank_states is None or bank_prototypes is None or len(bank_states) == 0:
-            return
+            return {"accepted": True, "reason": "no_bank_states"}
 
         self.model.eval()
         with torch.no_grad():
@@ -1244,6 +1400,8 @@ class GHOSTClient(BaseClient):
             probs = self._route(emb, use_prior=False)
             local_protos = self._compute_expert_prototypes(emb, probs, mask).cpu()
 
+        applied_count = 0
+        best_sims = []
         for local_idx in range(self.num_shared_experts):
             similarities = [
                 _cosine_similarity(local_protos[local_idx], bank_prototypes[gid])
@@ -1252,6 +1410,7 @@ class GHOSTClient(BaseClient):
             sim_tensor = torch.tensor(similarities)
             best_gid = int(sim_tensor.argmax().item())
             best_sim = float(sim_tensor[best_gid].item())
+            best_sims.append(best_sim)
 
             if best_sim >= self.bank_sim_threshold_high:
                 blend_alpha = min(self.bank_blend, self.bank_blend_high)
@@ -1265,6 +1424,31 @@ class GHOSTClient(BaseClient):
                 bank_states[best_gid],
                 blend_alpha=blend_alpha,
             )
+            applied_count += 1
+
+        after_eval = self.evaluate(split=eval_split)
+        after_acc = None if after_eval is None else float(after_eval["acc"])
+
+        accepted = True
+        if (
+            before_acc is not None
+            and after_acc is not None
+            and after_acc + 1e-6 < before_acc
+        ):
+            for expert, state in zip(self.shared_experts, backup_states):
+                expert.load_state_dict(state, strict=False)
+            self.routing_prior = backup_routing_prior
+            accepted = False
+
+        return {
+            "accepted": bool(accepted),
+            "eval_split": str(eval_split),
+            "before_acc": None if before_acc is None else float(before_acc),
+            "after_acc": None if after_acc is None else float(after_acc),
+            "applied_experts": int(applied_count),
+            "mean_best_sim": float(np.mean(best_sims)) if len(best_sims) > 0 else 0.0,
+            "min_best_sim": float(np.min(best_sims)) if len(best_sims) > 0 else 0.0,
+        }
 
     def evaluate(self, split="test"):
         mask = self._get_mask(split=split)
