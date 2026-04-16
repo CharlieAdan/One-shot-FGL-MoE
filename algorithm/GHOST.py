@@ -436,11 +436,27 @@ class GHOSTServer(BaseServer):
             package["client_id"] = int(cid)
             uploads.append(package)
 
+            runtime_snapshot = self.clients[cid].export_runtime_matrices(
+                use_prior=False
+            )
+
             local_stage.append(
                 {
                     "client_id": int(cid),
-                    "routing_signature": package["routing_signature"],
-                    "expert_prototypes": package["expert_prototypes"],
+                    "routing_signature": runtime_snapshot["routing_signature"],
+                    "expert_prototypes": runtime_snapshot["expert_prototypes"],
+                    "routing_prior": runtime_snapshot["routing_prior"],
+                    "router_temperature": runtime_snapshot["router_temperature"],
+                    "router_topk": runtime_snapshot["router_topk"],
+                    "routing_prior_mix": runtime_snapshot["routing_prior_mix"],
+                    "use_prior": runtime_snapshot["use_prior"],
+                    "node_route_probs": runtime_snapshot["node_route_probs"],
+                    "node_homophily": runtime_snapshot["node_homophily"],
+                    "node_features": runtime_snapshot["node_features"],
+                    "expert_node_correct": runtime_snapshot["expert_node_correct"],
+                    "expert_node_confidence": runtime_snapshot[
+                        "expert_node_confidence"
+                    ],
                     "expert_confidence": package["expert_confidence"],
                     "global_confidence": package["global_confidence"],
                 }
@@ -760,6 +776,30 @@ class GHOSTClient(BaseClient):
             getattr(args, "router_supervision_mode", "kl")
         ).lower()
         self.expert_anchor_weight = float(getattr(args, "expert_anchor_weight", 0.1))
+        self.expert_semantic_temp = float(getattr(args, "expert_semantic_temp", 0.35))
+        self.expert_semantic_sharpness = float(
+            getattr(args, "expert_semantic_sharpness", 2.0)
+        )
+        self.semantic_contrast_strength = float(
+            getattr(args, "semantic_contrast_strength", 0.6)
+        )
+        self.semantic_route_bias_init = float(
+            getattr(args, "semantic_route_bias_init", 0.25)
+        )
+        self.semantic_route_bias_decay = float(
+            getattr(args, "semantic_route_bias_decay", 1.0)
+        )
+        self.semantic_block_hard_ratio = float(
+            np.clip(getattr(args, "semantic_block_hard_ratio", 0.5), 0.0, 1.0)
+        )
+        self.semantic_tail_boost = float(
+            getattr(args, "semantic_tail_boost", 1.8)
+        )
+        self.expert_semantic_margin = float(getattr(args, "expert_semantic_margin", 0.05))
+        self.expert_specialization_weight = float(getattr(args, "expert_specialization_weight", 0.7))
+        self.expert_margin_weight = float(getattr(args, "expert_margin_weight", 0.03))
+        self.expert_mutex_weight = float(getattr(args, "expert_mutex_weight", 0.02))
+        self.expert_hsic_weight = float(getattr(args, "expert_hsic_weight", 0.02))
         self.private_expert_enabled = int(getattr(args, "private_expert_enabled", 1)) == 1
         self.private_gate_enabled = int(getattr(args, "private_gate_enabled", 1)) == 1
         self.private_gate_hidden = int(getattr(args, "private_gate_hidden", 8))
@@ -801,12 +841,113 @@ class GHOSTClient(BaseClient):
             mixed_coeffs = mixed_coeffs / mixed_coeffs.sum(dim=1, keepdim=True).clamp_min(1e-8)
             expert_coeffs[num_semantic_bases:] = mixed_coeffs
 
-        base_projection = torch.randn(
-            (num_semantic_bases, hidden_dim),
-            generator=semantic_gen,
-            dtype=torch.float32,
-        )
+        with torch.no_grad():
+            emb_for_semantic, _ = self.model(self.data)
+            emb_for_semantic = emb_for_semantic.detach()
+
+        num_nodes = int(emb_for_semantic.shape[0])
+        y = self.data.y
+        node_device = emb_for_semantic.device
+
+        degree = torch.zeros(num_nodes, dtype=torch.float32, device=node_device)
+        homophily = torch.full((num_nodes,), 0.5, dtype=torch.float32, device=node_device)
+        if hasattr(self.data, "edge_index") and self.data.edge_index.numel() > 0:
+            src = self.data.edge_index[0]
+            dst = self.data.edge_index[1]
+            same_label = (y[src] == y[dst]).float()
+            degree.scatter_add_(0, src, torch.ones_like(src, dtype=torch.float32))
+            homophily = torch.zeros(num_nodes, dtype=torch.float32, device=node_device)
+            homophily.scatter_add_(0, src, same_label)
+            homophily = homophily / degree.clamp_min(1.0)
+
+        valid_hom = homophily
+        q_low = torch.quantile(valid_hom, 0.3)
+        q_high = torch.quantile(valid_hom, 0.7)
+
+        community_mask = homophily >= q_high
+        heterophily_mask = homophily <= q_low
+
+        boundary_mask = (homophily >= 0.4) & (homophily <= 0.6)
+        min_k = max(1, int(np.ceil(0.1 * num_nodes)))
+        max_k = max(min_k, int(np.floor(0.4 * num_nodes)))
+        b_count = int(boundary_mask.sum().item())
+        if b_count < min_k or b_count > max_k:
+            dev = torch.abs(homophily - 0.5)
+            k = min(max_k, max(min_k, int(0.2 * num_nodes)))
+            keep = torch.topk(dev, k=k, largest=False).indices
+            boundary_mask = torch.zeros_like(boundary_mask)
+            boundary_mask[keep] = True
+
+        x_feat = self.data.x.detach().to(node_device).float()
+        feat_center = x_feat.mean(dim=0, keepdim=True)
+        feat_score = torch.norm(x_feat - feat_center, dim=1)
+        k_feat = min(max_k, max(min_k, int(0.2 * num_nodes)))
+        feat_idx = torch.topk(feat_score, k=k_feat, largest=True).indices
+        feature_mask = torch.zeros((num_nodes,), dtype=torch.bool, device=node_device)
+        feature_mask[feat_idx] = True
+
+        semantic_masks = [community_mask, boundary_mask, heterophily_mask, feature_mask]
+
+        train_mask_sem = self._get_mask(split="train")
+        nmf_x = emb_for_semantic[train_mask_sem].detach().cpu().float().numpy()
+        nmf_x = nmf_x - nmf_x.min(axis=0, keepdims=True) + 1e-6
+        from sklearn.decomposition import NMF
+        nmf = NMF(n_components=4, init="nndsvd", random_state=42, max_iter=500)
+        nmf_w = nmf.fit_transform(nmf_x)
+        base_projection = torch.tensor(nmf.components_, dtype=torch.float32)
+        sem_signal = torch.stack(
+            [community_mask.float(), boundary_mask.float(), heterophily_mask.float(), feature_mask.float()],
+            dim=1,
+        )[train_mask_sem].detach().cpu().float()
+        nmf_w_t = torch.tensor(nmf_w, dtype=torch.float32)
+        used = set()
+        reorder = []
+        for sem_idx in range(4):
+            best_idx, best_score = -1, -1e9
+            for comp_idx in range(4):
+                if comp_idx in used:
+                    continue
+                s = F.cosine_similarity(sem_signal[:, sem_idx], nmf_w_t[:, comp_idx], dim=0).item()
+                if s > best_score:
+                    best_idx, best_score = comp_idx, s
+            reorder.append(best_idx)
+            used.add(best_idx)
+        base_projection = base_projection[reorder]
+        nmf_all_x = emb_for_semantic.detach().cpu().float().numpy()
+        nmf_all_x = nmf_all_x - nmf_x.min(axis=0, keepdims=True) + 1e-6
+        nmf_node_soft = torch.tensor(nmf.transform(nmf_all_x), dtype=torch.float32)[:, reorder]
+        nmf_node_soft = nmf_node_soft / nmf_node_soft.sum(dim=1, keepdim=True).clamp_min(1e-8)
+        self.nmf_semantic_soft = nmf_node_soft.to(self.device)
         base_projection = F.normalize(base_projection, p=2, dim=1)
+        ortho_rows = []
+        for row in base_projection:
+            vec = row.clone()
+            for prev in ortho_rows:
+                vec = vec - torch.dot(vec, prev) * prev
+            vec = vec / vec.norm(p=2).clamp_min(1e-8)
+            ortho_rows.append(vec)
+        base_projection = torch.stack(ortho_rows, dim=0)
+        if base_projection.shape[0] > 1 and self.semantic_contrast_strength > 0.0:
+            contrast_rows = []
+            row_sum = base_projection.sum(dim=0, keepdim=True)
+            for idx in range(base_projection.shape[0]):
+                others = (row_sum - base_projection[idx : idx + 1]) / max(
+                    base_projection.shape[0] - 1, 1
+                )
+                vec = base_projection[idx] - self.semantic_contrast_strength * others.squeeze(0)
+                vec = vec / vec.norm(p=2).clamp_min(1e-8)
+                contrast_rows.append(vec)
+            base_projection = torch.stack(contrast_rows, dim=0)
+        ortho_rows = []
+        for row in base_projection:
+            vec = row.clone()
+            for prev in ortho_rows:
+                vec = vec - torch.dot(vec, prev) * prev
+            vec = vec / vec.norm(p=2).clamp_min(1e-8)
+            ortho_rows.append(vec)
+        base_projection = torch.stack(ortho_rows, dim=0)
+        basis_cos = torch.matmul(base_projection, base_projection.t()).detach().cpu().numpy()
+        print("semantic_basis_cosine:\n" + np.array2string(basis_cos, precision=3))
         semantic_vectors = torch.matmul(expert_coeffs, base_projection)
         semantic_vectors = F.normalize(semantic_vectors, p=2, dim=1)
         self.semantic_anchors = semantic_vectors.clone().to(self.device)
@@ -826,11 +967,55 @@ class GHOSTClient(BaseClient):
                 down_init = rank_profile.to(self.device) * semantic_vec.unsqueeze(0)
                 expert.down.weight.data.copy_(down_init * 0.01)
                 nn.init.normal_(expert.up.weight, mean=0.0, std=0.01)
-                if expert_idx < num_semantic_bases:
-                    expert.bias.data.fill_(0.1)
-                else:
-                    expert.bias.data.fill_(0.05)
+                expert.bias.data.zero_()
             self.shared_experts.append(expert)
+
+        # Initialize first 4 experts with semantic-specific class priors so
+        # expert ability is more aligned from the start.
+        with torch.no_grad():
+            init_train_mask = self._get_mask(split="train")
+            y_all = self.data.y
+            hom = torch.full(
+                (emb_for_semantic.shape[0],),
+                0.5,
+                dtype=torch.float32,
+                device=self.device,
+            )
+            if hasattr(self.data, "edge_index") and self.data.edge_index.numel() > 0:
+                src = self.data.edge_index[0]
+                dst = self.data.edge_index[1]
+                same = (y_all[src] == y_all[dst]).float()
+                deg = torch.zeros_like(hom)
+                deg.scatter_add_(0, src, torch.ones_like(src, dtype=torch.float32))
+                hom = torch.zeros_like(hom)
+                hom.scatter_add_(0, src, same)
+                hom = hom / deg.clamp_min(1.0)
+
+            x0 = self.data.x.float().to(self.device)
+            feat = torch.norm(x0 - x0.mean(dim=0, keepdim=True), dim=1)
+            feat_z = (feat - feat.min()) / (feat.max() - feat.min() + 1e-8)
+            score = torch.stack(
+                [
+                    hom.clamp(0.0, 1.0),
+                    (1.0 - 2.0 * torch.abs(hom - 0.5)).clamp(0.0, 1.0),
+                    (1.0 - hom).clamp(0.0, 1.0),
+                    feat_z.clamp(0.0, 1.0),
+                ],
+                dim=1,
+            )
+            soft4_init = F.softmax(score / 0.35, dim=1)
+
+            for expert_idx in range(min(4, self.num_shared_experts)):
+                w = soft4_init[:, expert_idx] * init_train_mask.float()
+                if float(w.sum().item()) <= 1e-8:
+                    continue
+                cls_count = torch.zeros(
+                    (self.num_classes,), dtype=torch.float32, device=self.device
+                )
+                cls_count.scatter_add_(0, y_all, w)
+                cls_count = cls_count + 1.0
+                prior = cls_count / cls_count.sum().clamp_min(1e-8)
+                self.shared_experts[expert_idx].bias.data.copy_(torch.log(prior))
 
         if self.private_expert_enabled:
             private_rank = max(4, min(hidden_dim, int(self.private_expert_rank)))
@@ -852,6 +1037,10 @@ class GHOSTClient(BaseClient):
             self.private_expert = None
             self.private_gate = None
         self.router = ExpertRouter(hidden_dim, self.num_shared_experts).to(self.device)
+        if self.router.fc.weight.shape[0] >= 4:
+            with torch.no_grad():
+                self.router.fc.weight.data[:4].copy_(self.semantic_anchors[:4])
+                self.router.fc.bias.data[:4].zero_()
 
         shared_expert_params = (
             list(self.shared_experts.parameters())
@@ -1135,8 +1324,209 @@ class GHOSTClient(BaseClient):
 
         emb = emb.detach()
         train_mask = self._get_mask(split="train")
-        probs = self._route(emb, use_prior=True)
-        shared_logits, expert_logits = self._shared_logits(emb, probs)
+        probs_prior = self._route(emb, use_prior=True)
+        probs_flex = self._route(emb, use_prior=False)
+        probs = 0.3 * probs_prior + 0.7 * probs_flex
+        probs = probs / probs.sum(dim=1, keepdim=True).clamp_min(1e-8)
+        local_t = int(self.local_step % max(1, int(getattr(self.args, "T_L", 10))))
+        if local_t < 3:
+            focus_idx = 0
+        elif local_t < 6:
+            focus_idx = 1
+        elif local_t < 8:
+            focus_idx = 2
+        else:
+            focus_idx = -1
+        for expert in self.shared_experts:
+            for p in expert.parameters():
+                p.requires_grad = True
+        raw_x = self.data.x.float().to(self.device)
+        if raw_x.shape[1] >= emb.shape[1]:
+            raw_emb = raw_x[:, : emb.shape[1]]
+        else:
+            raw_emb = F.pad(raw_x, (0, emb.shape[1] - raw_x.shape[1]))
+        hetero_emb = emb
+        if hasattr(self.data, "edge_index") and self.data.edge_index.numel() > 0:
+            src, dst = self.data.edge_index[0], self.data.edge_index[1]
+            het_mask = (self.data.y[src] != self.data.y[dst])
+            if int(het_mask.sum().item()) > 0:
+                hs, hd = src[het_mask], dst[het_mask]
+                agg = torch.zeros_like(emb)
+                deg = torch.zeros((emb.shape[0],), dtype=emb.dtype, device=self.device)
+                agg.scatter_add_(0, hs.unsqueeze(1).expand(-1, emb.shape[1]), emb[hd])
+                deg.scatter_add_(0, hs, torch.ones_like(hs, dtype=emb.dtype))
+                hetero_emb = torch.where(deg.unsqueeze(1) > 0, agg / deg.unsqueeze(1).clamp_min(1.0), emb)
+        expert_inputs = [emb for _ in range(self.num_shared_experts)]
+        if self.num_shared_experts >= 4:
+            expert_inputs[0] = emb
+            expert_inputs[1] = raw_emb - emb
+            expert_inputs[2] = hetero_emb
+            expert_inputs[3] = raw_emb
+        for i in range(self.num_shared_experts):
+            x_i = expert_inputs[i]
+            x_i = x_i - x_i.mean(dim=0, keepdim=True)
+            x_i = x_i / x_i.std(dim=0, keepdim=True).clamp_min(1e-4)
+            expert_inputs[i] = x_i
+        expert_logits = torch.stack([self.shared_experts[i](expert_inputs[i]) for i in range(self.num_shared_experts)], dim=1)
+        uniform_probs = torch.full_like(probs, 1.0 / float(self.num_shared_experts))
+        if focus_idx >= 0 and focus_idx < self.num_shared_experts:
+            focus_probs = torch.zeros_like(probs)
+            focus_probs[:, focus_idx] = 1.0
+            probs_train = 0.4 * probs + 0.3 * uniform_probs + 0.3 * focus_probs
+        else:
+            probs_train = 0.7 * probs + 0.3 * uniform_probs
+        probs_train = probs_train / probs_train.sum(dim=1, keepdim=True).clamp_min(1e-8)
+        shared_logits = (probs_train.unsqueeze(-1) * expert_logits).sum(dim=1)
+
+        expert_grad_scale = torch.full(
+            (self.num_shared_experts,), 1.0, dtype=emb.dtype, device=self.device
+        )
+        if focus_idx >= 0 and focus_idx < self.num_shared_experts:
+            expert_grad_scale = expert_grad_scale * 0.1
+            expert_grad_scale[focus_idx] = 1.0
+
+        loss_semantic_spec = torch.tensor(0.0, device=self.device)
+        loss_hsic = torch.tensor(0.0, device=self.device)
+        semantic_target = None
+        if False and probs.shape[1] >= 4 and int(train_mask.sum().item()) > 0:
+            if hasattr(self.data, "node_homophily") and self.data.node_homophily.shape[0] == emb.shape[0]:
+                hom = self.data.node_homophily.to(self.device).float()
+            else:
+                hom = torch.full((emb.shape[0],), 0.5, dtype=torch.float32, device=self.device)
+                if hasattr(self.data, "edge_index") and self.data.edge_index.numel() > 0:
+                    src, dst = self.data.edge_index[0], self.data.edge_index[1]
+                    same = (self.data.y[src] == self.data.y[dst]).float()
+                    deg = torch.zeros_like(hom)
+                    deg.scatter_add_(0, src, torch.ones_like(src, dtype=torch.float32))
+                    hom = torch.zeros_like(hom)
+                    hom.scatter_add_(0, src, same)
+                    hom = hom / deg.clamp_min(1.0)
+            x = self.data.x.float().to(self.device)
+            feat = torch.norm(x - x.mean(dim=0, keepdim=True), dim=1)
+            feat_z = (feat - feat.min()) / (feat.max() - feat.min() + 1e-8)
+            score = torch.stack([
+                hom.clamp(0.0, 1.0),
+                (1.0 - 2.0 * torch.abs(hom - 0.5)).clamp(0.0, 1.0),
+                (1.0 - hom).clamp(0.0, 1.0),
+                feat_z.clamp(0.0, 1.0),
+            ], dim=1)
+            score = (score - score.mean(dim=0, keepdim=True)) / score.std(dim=0, keepdim=True).clamp_min(1e-4)
+            score = torch.sigmoid(score)
+            score = score / score.mean(dim=0, keepdim=True).clamp_min(1e-4)
+            soft4 = F.softmax(score / max(self.expert_semantic_temp, 1e-3), dim=1)
+            if hasattr(self, "nmf_semantic_soft") and self.nmf_semantic_soft.shape[0] == soft4.shape[0]:
+                soft4 = 0.45 * self.nmf_semantic_soft[:, :4] + 0.55 * soft4
+            soft4 = soft4.pow(max(self.expert_semantic_sharpness, 1.0))
+            soft4 = soft4 / soft4.sum(dim=1, keepdim=True).clamp_min(1e-8)
+            hard4 = torch.zeros_like(soft4)
+            hard4.scatter_(1, torch.argmax(soft4, dim=1, keepdim=True), 1.0)
+            soft4 = self.semantic_block_hard_ratio * hard4 + (1.0 - self.semantic_block_hard_ratio) * soft4
+            soft4 = soft4 / soft4.sum(dim=1, keepdim=True).clamp_min(1e-8)
+
+            semantic_bias = self.semantic_route_bias_init * ((1.0 - self._schedule_progress()) ** self.semantic_route_bias_decay)
+            if semantic_bias > 1e-8:
+                bias = torch.zeros_like(probs)
+                bias[:, :4] = soft4 - 0.25
+                probs = probs * torch.exp(semantic_bias * bias)
+                probs = probs / probs.sum(dim=1, keepdim=True).clamp_min(1e-8)
+                shared_logits = (probs.unsqueeze(-1) * expert_logits).sum(dim=1)
+
+            semantic_target = torch.zeros_like(probs)
+            semantic_target[:, :4] = soft4
+            semantic_target = semantic_target / semantic_target.sum(dim=1, keepdim=True).clamp_min(1e-8)
+            grad_mask = 0.9 * hard4 + 0.1 * soft4
+            grad_mask[:, 1] = grad_mask[:, 1] * (self.semantic_tail_boost * 1.2)
+            grad_mask[:, 3] = grad_mask[:, 3] * self.semantic_tail_boost
+            grad_mask[:, 0] = grad_mask[:, 0] * (1.0 + 0.8 * hard4[:, 0]) * (1.0 - 0.6 * (hard4[:, 1] + hard4[:, 3]))
+            gated_probs = probs.clone()
+            gated_probs[:, :4] = gated_probs[:, :4] * grad_mask
+            gated_probs = gated_probs / gated_probs.sum(dim=1, keepdim=True).clamp_min(1e-8)
+            shared_logits = (gated_probs.unsqueeze(-1) * expert_logits).sum(dim=1)
+
+            train_soft4 = soft4[train_mask]
+            train_y = self.data.y[train_mask]
+            logp_all = F.log_softmax(expert_logits[train_mask], dim=2)
+            train_nll = -logp_all.gather(
+                2, train_y.view(-1, 1, 1).expand(-1, logp_all.shape[1], 1)
+            ).squeeze(2)
+
+            per_expert_sem_loss = []
+            for expert_idx in range(min(4, self.num_shared_experts)):
+                w = train_soft4[:, expert_idx]
+                if float(w.sum().item()) <= 1e-8:
+                    per_expert_sem_loss.append(None)
+                    continue
+                target_nll = train_nll[:, expert_idx]
+                per_expert_sem_loss.append((w * target_nll).sum() / w.sum().clamp_min(1e-8))
+
+            sem_weights = torch.tensor(
+                [1.2, self.semantic_tail_boost * 1.2, 1.0, self.semantic_tail_boost],
+                dtype=torch.float32,
+                device=self.device,
+            )
+            rank_terms = []
+            active_cnt = 0
+            for expert_idx, target_loss in enumerate(per_expert_sem_loss):
+                if target_loss is None:
+                    continue
+                active_cnt += 1
+                loss_semantic_spec = loss_semantic_spec + sem_weights[expert_idx] * target_loss
+                w = train_soft4[:, expert_idx]
+                if float(w.sum().item()) <= 1e-8:
+                    continue
+                for other_idx, other_loss in enumerate(per_expert_sem_loss):
+                    if other_loss is None or other_idx == expert_idx:
+                        continue
+                    other_nll = train_nll[:, other_idx]
+                    rank_terms.append(
+                        (w * F.relu(target_nll + self.expert_semantic_margin - other_nll)).sum()
+                        / w.sum().clamp_min(1e-8)
+                    )
+            if active_cnt > 0:
+                loss_semantic_spec = self.expert_specialization_weight * loss_semantic_spec / max(1, active_cnt)
+            if len(rank_terms) > 0:
+                loss_semantic_spec = loss_semantic_spec + self.expert_margin_weight * torch.stack(rank_terms).mean()
+            w_comm = train_soft4[:, 0]
+            w_bound = train_soft4[:, 1]
+            cb_terms = []
+            if float(w_comm.sum().item()) > 1e-8:
+                cb_terms.append((w_comm * F.relu(train_nll[:, 0] + self.expert_semantic_margin - train_nll[:, 1])).sum() / w_comm.sum().clamp_min(1e-8))
+            if float(w_bound.sum().item()) > 1e-8:
+                cb_terms.append((w_bound * F.relu(train_nll[:, 1] + self.expert_semantic_margin - train_nll[:, 0])).sum() / w_bound.sum().clamp_min(1e-8))
+                cb_terms.append((w_bound * F.relu(train_nll[:, 1] + self.expert_semantic_margin - train_nll[:, 3])).sum() / w_bound.sum().clamp_min(1e-8))
+            if len(cb_terms) > 0:
+                loss_semantic_spec = loss_semantic_spec + self.expert_margin_weight * torch.stack(cb_terms).mean()
+
+            pred = torch.argmax(expert_logits[train_mask, :4, :], dim=2)
+            correct = (pred == train_y.unsqueeze(1)).float()
+            mutex_terms = []
+            for sem_idx in range(min(4, self.num_shared_experts)):
+                w = train_soft4[:, sem_idx]
+                denom = w.sum().clamp_min(1e-8)
+                if float(denom.item()) <= 1e-8:
+                    continue
+                target_acc = (w * correct[:, sem_idx]).sum() / denom
+                for other_idx in range(min(4, self.num_shared_experts)):
+                    if other_idx == sem_idx:
+                        continue
+                    other_acc = (w * correct[:, other_idx]).sum() / denom
+                    mutex_terms.append(F.relu(other_acc - target_acc))
+            if len(mutex_terms) > 0:
+                loss_semantic_spec = loss_semantic_spec + self.expert_mutex_weight * torch.stack(mutex_terms).mean()
+            if self.expert_hsic_weight > 0 and int(train_mask.sum().item()) > 2:
+                train_prob = F.softmax(expert_logits[train_mask, :4, :], dim=2)
+                n = int(train_prob.shape[0])
+                h = torch.eye(n, device=self.device) - torch.ones((n, n), device=self.device) / float(n)
+                hsic_terms = []
+                for i in range(4):
+                    xi = train_prob[:, i, :] - train_prob[:, i, :].mean(dim=0, keepdim=True)
+                    ki = torch.matmul(xi, xi.t())
+                    for j in range(i + 1, 4):
+                        xj = train_prob[:, j, :] - train_prob[:, j, :].mean(dim=0, keepdim=True)
+                        kj = torch.matmul(xj, xj.t())
+                        hsic_terms.append(torch.trace(torch.matmul(torch.matmul(ki, h), torch.matmul(kj, h))) / max((n - 1) ** 2, 1))
+                if len(hsic_terms) > 0:
+                    loss_hsic = self.expert_hsic_weight * torch.stack(hsic_terms).mean()
         if not self.private_expert_enabled:
             self.shared_expert_optimizer.zero_grad()
             log_probs = F.log_softmax(shared_logits, dim=1)
@@ -1164,6 +1554,16 @@ class GHOSTClient(BaseClient):
             else:
                 loss_route_sup = torch.tensor(0.0, device=self.device)
 
+            loss_route_node = torch.tensor(0.0, device=self.device)
+            if semantic_target is not None:
+                node_w = float(getattr(self.args, "router_node_supervision_weight", 0.5 * self.router_supervision_weight))
+                loss_route_node = node_w * F.kl_div(
+                    torch.log(probs[train_mask].clamp_min(1e-8)),
+                    semantic_target[train_mask],
+                    reduction="batchmean",
+                    log_target=False,
+                )
+
             protos = self._compute_expert_prototypes(emb, probs, train_mask)
             protos = F.normalize(protos, p=2, dim=1)
             sim_mat = torch.matmul(protos, protos.t())
@@ -1190,10 +1590,18 @@ class GHOSTClient(BaseClient):
                 + ent_weight * entropy
                 + bal_weight * balance
                 + self.router_supervision_weight * loss_route_sup
+                + loss_route_node
+                + loss_semantic_spec
                 + self.expert_anchor_weight * loss_anchor
                 + self.expert_decorr_weight * loss_decorr
+                + loss_hsic
             )
             loss_shared.backward()
+            for idx, expert in enumerate(self.shared_experts):
+                scale = float(expert_grad_scale[idx].item())
+                for p in expert.parameters():
+                    if p.grad is not None:
+                        p.grad.mul_(scale)
             self.shared_expert_optimizer.step()
             self.local_step += 1
             return float(base_loss + loss_shared.item())
@@ -1221,6 +1629,16 @@ class GHOSTClient(BaseClient):
                 )
         else:
             loss_route_sup = torch.tensor(0.0, device=self.device)
+
+        loss_route_node = torch.tensor(0.0, device=self.device)
+        if semantic_target is not None:
+            node_w = float(getattr(self.args, "router_node_supervision_weight", 0.5 * self.router_supervision_weight))
+            loss_route_node = node_w * F.kl_div(
+                torch.log(probs[train_mask].clamp_min(1e-8)),
+                semantic_target[train_mask],
+                reduction="batchmean",
+                log_target=False,
+            )
 
         protos = self._compute_expert_prototypes(emb, probs, train_mask)
         protos = F.normalize(protos, p=2, dim=1)
@@ -1254,10 +1672,18 @@ class GHOSTClient(BaseClient):
                 + ent_weight * entropy
                 + bal_weight * balance
                 + self.router_supervision_weight * loss_route_sup
+                + loss_route_node
+                + loss_semantic_spec
                 + self.expert_anchor_weight * loss_anchor
                 + self.expert_decorr_weight * loss_decorr
+                + loss_hsic
             )
             loss_shared.backward()
+            for idx, expert in enumerate(self.shared_experts):
+                scale = float(expert_grad_scale[idx].item())
+                for p in expert.parameters():
+                    if p.grad is not None:
+                        p.grad.mul_(scale)
             self.shared_expert_optimizer.step()
             self.local_step += 1
             return float(base_loss + loss_shared.item())
@@ -1354,6 +1780,28 @@ class GHOSTClient(BaseClient):
             protos = self._compute_expert_prototypes(emb, probs, mask)
             routing_signature = probs[mask].mean(dim=0)
 
+            # Node-level routing and expert ability diagnostics for trace-only evaluation.
+            expert_logits = [expert(emb) for expert in self.shared_experts]
+            expert_logits = torch.stack(expert_logits, dim=1)  # [N, E, C]
+            expert_pred = expert_logits.argmax(dim=2)
+            label_expand = self.data.y.view(-1, 1).expand(-1, expert_pred.shape[1])
+            expert_node_correct = (expert_pred == label_expand).float()
+            expert_node_conf = F.softmax(expert_logits, dim=2).max(dim=2).values
+
+            num_nodes = int(self.data.y.shape[0])
+            homophily = torch.full(
+                (num_nodes,), 0.5, dtype=torch.float32, device=emb.device
+            )
+            if hasattr(self.data, "edge_index") and self.data.edge_index.numel() > 0:
+                src = self.data.edge_index[0]
+                dst = self.data.edge_index[1]
+                same_label = (self.data.y[src] == self.data.y[dst]).float()
+                degree = torch.zeros(num_nodes, dtype=torch.float32, device=emb.device)
+                degree.scatter_add_(0, src, torch.ones_like(src, dtype=torch.float32))
+                homophily = torch.zeros(num_nodes, dtype=torch.float32, device=emb.device)
+                homophily.scatter_add_(0, src, same_label)
+                homophily = homophily / degree.clamp_min(1.0)
+
         return {
             "routing_signature": routing_signature,
             "expert_prototypes": protos,
@@ -1362,6 +1810,11 @@ class GHOSTClient(BaseClient):
             "router_topk": int(self._current_topk()),
             "routing_prior_mix": float(self._current_routing_prior_mix()),
             "use_prior": bool(use_prior),
+            "node_route_probs": probs[mask].detach().cpu(),
+            "node_homophily": homophily[mask].detach().cpu(),
+            "node_features": self.data.x[mask].detach().cpu(),
+            "expert_node_correct": expert_node_correct[mask].detach().cpu(),
+            "expert_node_confidence": expert_node_conf[mask].detach().cpu(),
         }
 
     def _load_blended_state(self, module, global_state, blend_alpha=None):

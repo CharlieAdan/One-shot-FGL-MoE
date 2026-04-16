@@ -1,338 +1,375 @@
+import argparse
+import glob
 import json
 import os
 
 import matplotlib.pyplot as plt
 import numpy as np
-import torch
-import torch.nn.functional as F
-from tqdm import tqdm
-
-from args import args
-from utils.set_seed import set_random_seed
-from utils.taskflow import TaskFlow
 
 
-class ExpertPreferenceVerifier:
-    def __init__(self, args, server):
-        self.args = args
-        self.server = server
-        self.clients = server.clients
-        self.device = torch.device(
-            "cuda:" + str(args.device_id) if torch.cuda.is_available() else "cpu"
-        )
+SEMANTIC_NAMES = ["Community", "Boundary", "Heterophily", "Feature"]
 
-        self.semantic_names = ["Community", "Boundary", "Heterophily", "Feature"]
-        self.num_semantics = 4
 
-        self.results = {
-            "init": {},
-            "trained": {},
-            "meta": {
-                "dataset": str(getattr(args, "dataset", "unknown")),
-                "num_clients": int(getattr(args, "num_clients", len(self.clients))),
-                "num_rounds": int(getattr(args, "num_rounds", 1)),
-                "T_L": int(getattr(args, "T_L", 1)),
-                "num_shared_experts": int(getattr(args, "num_shared_experts", 0)),
-            },
+def _load_json(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _safe_array(value):
+    if value is None:
+        return None
+    arr = np.asarray(value)
+    if arr.size == 0:
+        return None
+    return arr
+
+
+def _bounded_mask(score, mode="high", min_ratio=0.1, max_ratio=0.4):
+    score = np.asarray(score, dtype=np.float32).reshape(-1)
+    n = int(score.shape[0])
+    if n <= 0:
+        return np.zeros((0,), dtype=bool)
+
+    min_k = max(1, int(np.ceil(min_ratio * n)))
+    max_k = max(min_k, int(np.floor(max_ratio * n)))
+    if mode == "high":
+        order = np.argsort(score)[::-1]
+    else:
+        order = np.argsort(score)
+    k = min(max_k, max(min_k, int(0.3 * n)))
+    chosen = order[:k]
+    mask = np.zeros((n,), dtype=bool)
+    mask[chosen] = True
+    return mask
+
+
+def _feature_mask_from_x(x, min_ratio=0.1, max_ratio=0.4):
+    x = np.asarray(x, dtype=np.float32)
+    if x.ndim != 2 or x.shape[0] <= 0:
+        return np.zeros((0,), dtype=bool)
+    center = np.mean(x, axis=0, keepdims=True)
+    z = x - center
+    score = np.sqrt(np.sum(z * z, axis=1))
+    return _bounded_mask(score, mode="high", min_ratio=min_ratio, max_ratio=max_ratio)
+
+
+def _build_semantic_masks(client_payload):
+    hom = _safe_array(client_payload.get("node_homophily"))
+    x = _safe_array(client_payload.get("node_features"))
+
+    if hom is None:
+        return None, {
+            "reason": "missing_node_homophily",
+            "coverage": 0.0,
         }
 
-    def _get_train_mask(self, client):
-        if hasattr(client, "_get_mask"):
-            return client._get_mask(split="train")
-        data = client.data
-        if hasattr(data, "train_mask") and int(data.train_mask.sum().item()) > 0:
-            return data.train_mask
-        return torch.ones(len(data.y), dtype=torch.bool, device=data.y.device)
-
-    def _generate_semantic_masks(self, client, cid):
-        data = client.data
-        y = data.y
-        num_nodes = int(y.shape[0])
-        node_device = y.device
-
-        community_mask = torch.zeros(num_nodes, dtype=torch.bool, device=node_device)
-        boundary_mask = torch.zeros(num_nodes, dtype=torch.bool, device=node_device)
-        heterophily_mask = torch.zeros(num_nodes, dtype=torch.bool, device=node_device)
-        feature_mask = torch.zeros(num_nodes, dtype=torch.bool, device=node_device)
-
-        if hasattr(data, "edge_index") and data.edge_index.numel() > 0:
-            src = data.edge_index[0]
-            dst = data.edge_index[1]
-            same_label = (y[src] == y[dst]).float()
-
-            degree = torch.zeros(num_nodes, dtype=torch.float32, device=node_device)
-            degree.scatter_add_(0, src, torch.ones_like(src, dtype=torch.float32))
-
-            homophily = torch.zeros(num_nodes, dtype=torch.float32, device=node_device)
-            homophily.scatter_add_(0, src, same_label)
-            homophily = homophily / degree.clamp_min(1.0)
-
-            community_mask = homophily > 0.7
-            heterophily_mask = homophily < 0.3
-
-            valid_degree = degree[degree > 0]
-            if valid_degree.numel() > 0:
-                deg_q80 = torch.quantile(valid_degree, 0.8)
-                boundary_mask = (degree >= deg_q80) & (homophily < 0.5)
-
-        # Deterministic pseudo "feature" nodes for reproducibility.
-        rng = torch.Generator(device="cpu")
-        rng.manual_seed(42 + int(cid))
-        pick = max(1, int(0.1 * num_nodes))
-        feature_idx = torch.randperm(num_nodes, generator=rng)[:pick].to(node_device)
-        feature_mask[feature_idx] = True
-
-        return {
-            "community": community_mask,
-            "boundary": boundary_mask,
-            "heterophily": heterophily_mask,
-            "feature": feature_mask,
+    hom = hom.astype(np.float32).reshape(-1)
+    n = int(hom.shape[0])
+    if n <= 0:
+        return None, {
+            "reason": "empty_node_homophily",
+            "coverage": 0.0,
         }
 
-    def _compute_expert_preference(self, client, semantic_masks):
-        client.model.eval()
-        with torch.no_grad():
-            emb, _ = client.model(client.data)
-            train_mask = self._get_train_mask(client)
+    community = _bounded_mask(hom, mode="high", min_ratio=0.1, max_ratio=0.4)
+    hetero = _bounded_mask(hom, mode="low", min_ratio=0.1, max_ratio=0.4)
 
-            # [N, E, C]
-            expert_logits = [expert(emb) for expert in client.shared_experts]
-            expert_logits = torch.stack(expert_logits, dim=1)
+    boundary = (hom >= 0.4) & (hom <= 0.6)
+    b_cnt = int(np.sum(boundary))
+    b_min = max(1, int(np.ceil(0.1 * n)))
+    b_max = max(b_min, int(np.floor(0.4 * n)))
+    if b_cnt < b_min or b_cnt > b_max:
+        dev = np.abs(hom - 0.5)
+        boundary = _bounded_mask(-dev, mode="high", min_ratio=0.1, max_ratio=0.4)
 
-            # Use max class confidence per expert to avoid positive/negative logit cancellation.
-            expert_conf = F.softmax(expert_logits, dim=2).max(dim=2).values
+    if x is not None and x.shape[0] == n:
+        feature = _feature_mask_from_x(x, min_ratio=0.1, max_ratio=0.4)
+    else:
+        dev = np.abs(hom - np.mean(hom))
+        feature = _bounded_mask(dev, mode="high", min_ratio=0.1, max_ratio=0.4)
 
-            num_experts = int(expert_conf.shape[1])
-            preference = np.zeros((num_experts, self.num_semantics), dtype=np.float32)
-            sem_counts = np.zeros((self.num_semantics,), dtype=np.int64)
+    masks = {
+        "community": community,
+        "boundary": boundary,
+        "heterophily": hetero,
+        "feature": feature,
+    }
+    counts = {name: int(np.sum(mask)) for name, mask in masks.items()}
+    coverage = float(sum(counts.values())) / float(max(1, n) * len(masks))
+    return masks, {
+        "reason": "ok",
+        "coverage": coverage,
+        "counts": counts,
+        "num_nodes": n,
+    }
 
-            for sem_idx, (_, sem_mask) in enumerate(semantic_masks.items()):
-                combined = sem_mask & train_mask
-                cnt = int(combined.sum().item())
-                sem_counts[sem_idx] = cnt
-                if cnt <= 0:
+
+def _normalize_columns(mat):
+    mat = np.asarray(mat, dtype=np.float32)
+    if mat.ndim != 2:
+        return mat
+    denom = np.clip(np.sum(mat, axis=0, keepdims=True), 1e-8, None)
+    return mat / denom
+
+
+def _compute_router_preference(client_payload, masks):
+    probs = _safe_array(client_payload.get("node_route_probs"))
+    if probs is None:
+        probs = _safe_array(client_payload.get("routing_probs"))
+
+    sig = _safe_array(client_payload.get("routing_signature"))
+
+    if probs is None and sig is None:
+        return None, "missing_probs_and_signature"
+    if probs is None:
+        sig = np.asarray(sig, dtype=np.float32).reshape(1, -1)
+        out = np.repeat(sig.T, len(SEMANTIC_NAMES), axis=1)
+        out = _normalize_columns(out)
+        return out, "signature_only"
+
+    probs = np.asarray(probs, dtype=np.float32)
+    if probs.ndim != 2:
+        return None, "invalid_probs_shape"
+
+    if masks is None:
+        mean_probs = np.mean(probs, axis=0, keepdims=True)
+        out = np.repeat(mean_probs.T, len(SEMANTIC_NAMES), axis=1)
+        out = _normalize_columns(out)
+        return out, "probs_without_semantic_masks"
+
+    out = np.zeros((probs.shape[1], len(SEMANTIC_NAMES)), dtype=np.float32)
+    for sem_idx, key in enumerate(["community", "boundary", "heterophily", "feature"]):
+        mask = masks[key]
+        if int(np.sum(mask)) <= 0:
+            continue
+        out[:, sem_idx] = np.mean(probs[mask], axis=0)
+    out = _normalize_columns(out)
+    return out, "ok"
+
+
+def _compute_expert_ability(client_payload, masks):
+    # Preferred explicit metric: per-node per-expert correctness (N, E).
+    correct = _safe_array(client_payload.get("expert_node_correct"))
+    if correct is not None:
+        correct = np.asarray(correct, dtype=np.float32)
+        if correct.ndim == 2:
+            if masks is None:
+                out = np.repeat(np.mean(correct, axis=0, keepdims=True).T, len(SEMANTIC_NAMES), axis=1)
+                return out, "correct_without_semantic_masks"
+            out = np.zeros((correct.shape[1], len(SEMANTIC_NAMES)), dtype=np.float32)
+            for sem_idx, key in enumerate(["community", "boundary", "heterophily", "feature"]):
+                mask = masks[key]
+                if int(np.sum(mask)) <= 0:
                     continue
-                mean_conf = expert_conf[combined].mean(dim=0)
-                preference[:, sem_idx] = mean_conf.detach().cpu().numpy()
+                out[:, sem_idx] = np.mean(correct[mask], axis=0)
+            return out, "ok"
 
-        row_sum = preference.sum(axis=1, keepdims=True)
-        preference = preference / np.clip(row_sum, 1e-8, None)
-        return preference, sem_counts
+    # Fallback for legacy trace: use local expert confidence proxy if available.
+    conf = _safe_array(client_payload.get("expert_node_confidence"))
+    if conf is not None:
+        conf = np.asarray(conf, dtype=np.float32)
+        if conf.ndim == 2:
+            if masks is None:
+                out = np.repeat(np.mean(conf, axis=0, keepdims=True).T, len(SEMANTIC_NAMES), axis=1)
+                return out, "confidence_without_semantic_masks"
+            out = np.zeros((conf.shape[1], len(SEMANTIC_NAMES)), dtype=np.float32)
+            for sem_idx, key in enumerate(["community", "boundary", "heterophily", "feature"]):
+                mask = masks[key]
+                if int(np.sum(mask)) <= 0:
+                    continue
+                out[:, sem_idx] = np.mean(conf[mask], axis=0)
+            return out, "confidence_proxy"
 
-    def _collect_preferences(self):
-        all_pref = []
-        all_acc = []
-        per_client = []
+    return None, "missing_expert_ability_fields"
 
-        for cid, client in enumerate(tqdm(self.clients, desc="clients", ncols=80)):
-            masks = self._generate_semantic_masks(client, cid)
-            pref, sem_counts = self._compute_expert_preference(client, masks)
-            all_pref.append(pref)
 
-            eval_out = None
-            if hasattr(client, "evaluate"):
-                eval_out = client.evaluate(split="test")
-            acc = None if eval_out is None else float(eval_out.get("acc", 0.0))
-            if acc is not None:
-                all_acc.append(acc)
+def _collect_client_map(payload):
+    out = {}
+    for item in payload.get("clients", []):
+        cid = int(item.get("client_id", -1))
+        if cid < 0:
+            continue
+        if "snapshot" in item and isinstance(item["snapshot"], dict):
+            out[cid] = dict(item["snapshot"])
+        else:
+            cp = dict(item)
+            cp.pop("client_id", None)
+            out[cid] = cp
+    return out
 
-            dom = np.argmax(pref, axis=1).tolist()
-            per_client.append(
-                {
-                    "client_id": int(cid),
-                    "acc": acc,
-                    "semantic_counts": {
-                        self.semantic_names[i]: int(sem_counts[i])
-                        for i in range(self.num_semantics)
-                    },
-                    "dominant_semantic_by_expert": {
-                        f"expert_{i}": self.semantic_names[int(dom[i])] for i in range(len(dom))
-                    },
-                    "preference": pref.tolist(),
-                }
-            )
 
-        mean_pref = np.mean(all_pref, axis=0) if len(all_pref) > 0 else np.zeros((0, 0), dtype=np.float32)
-        mean_acc = float(np.mean(all_acc)) if len(all_acc) > 0 else 0.0
+def _pick_latest(pattern):
+    paths = sorted(glob.glob(pattern))
+    if not paths:
+        return None
+    return paths[-1]
 
-        correct = 0
-        max_check = min(4, mean_pref.shape[0], self.num_semantics)
-        for i in range(max_check):
-            if int(np.argmax(mean_pref[i])) == i:
-                correct += 1
 
-        return {
-            "mean_preference": mean_pref,
-            "mean_acc": mean_acc,
-            "correct_count": int(correct),
-            "check_count": int(max_check),
-            "all_preferences": all_pref,
-            "all_accs": all_acc,
-            "per_client": per_client,
-        }
-
-    def _plot_preference(self, preference, stage):
-        os.makedirs("preference_plots", exist_ok=True)
-        plt.figure(figsize=(10, 6))
-
-        if preference.size == 0:
-            plt.title(f"Expert Preference Matrix ({stage}) - no data")
-            out_path = os.path.join("preference_plots", f"{stage}_preference.png")
-            plt.savefig(out_path, dpi=300, bbox_inches="tight")
-            plt.close()
-            return out_path
-
-        im = plt.imshow(preference, cmap="viridis", aspect="auto")
-        plt.xticks(range(self.num_semantics), self.semantic_names)
-        plt.yticks(range(preference.shape[0]), [f"Expert {i}" for i in range(preference.shape[0])])
-        plt.xlabel("Semantic Type")
-        plt.ylabel("Expert Index")
-        plt.title(f"Expert Preference Matrix ({stage})")
-        plt.colorbar(im, label="Preference Score")
-
-        for i in range(preference.shape[0]):
-            for j in range(preference.shape[1]):
-                val = float(preference[i, j])
-                color = "white" if val < 0.5 else "black"
-                plt.text(j, i, f"{val:.2f}", ha="center", va="center", color=color, fontsize=8)
-
-        out_path = os.path.join("preference_plots", f"{stage}_preference.png")
-        plt.savefig(out_path, dpi=300, bbox_inches="tight")
+def _plot_matrix(mat, title, path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    plt.figure(figsize=(10, 6))
+    if mat is None or mat.size == 0:
+        plt.title(title + " (no data)")
+        plt.savefig(path, dpi=300, bbox_inches="tight")
         plt.close()
-        return out_path
+        return
+    im = plt.imshow(mat, cmap="viridis", aspect="auto")
+    plt.xticks(range(len(SEMANTIC_NAMES)), SEMANTIC_NAMES)
+    plt.yticks(range(mat.shape[0]), [f"Expert {i}" for i in range(mat.shape[0])])
+    plt.title(title)
+    plt.colorbar(im)
+    for i in range(mat.shape[0]):
+        for j in range(mat.shape[1]):
+            v = float(mat[i, j])
+            plt.text(j, i, f"{v:.2f}", ha="center", va="center", color="white" if v < 0.5 else "black", fontsize=8)
+    plt.savefig(path, dpi=300, bbox_inches="tight")
+    plt.close()
 
-    def _analyze_preference_acc_relation(self, all_preferences, all_accs):
-        os.makedirs("preference_plots", exist_ok=True)
 
-        if len(all_preferences) == 0 or len(all_accs) == 0:
-            return {
-                "correlation": None,
-                "preference_strength_mean": 0.0,
-                "plot": None,
-            }
-
-        strengths = []
-        for pref in all_preferences:
-            max_pref = np.max(pref, axis=1)
-            strengths.append(float(np.mean(max_pref)))
-
-        corr = None
-        if len(strengths) >= 3 and len(all_accs) == len(strengths):
-            corr = float(np.corrcoef(strengths, all_accs)[0, 1])
-
-        plt.figure(figsize=(8, 5))
-        plt.scatter(strengths, all_accs, alpha=0.8)
-        plt.xlabel("Preference Strength")
-        plt.ylabel("Test Accuracy")
-        plt.title("Preference Strength vs Test Accuracy")
-        plt.grid(alpha=0.3)
-
-        if corr is not None and len(strengths) >= 3:
-            z = np.polyfit(strengths, all_accs, 1)
-            p = np.poly1d(z)
-            xs = np.asarray(strengths, dtype=np.float32)
-            plt.plot(xs, p(xs), "r--", alpha=0.8)
-
-        out_path = os.path.join("preference_plots", "preference_vs_acc.png")
-        plt.savefig(out_path, dpi=300, bbox_inches="tight")
-        plt.close()
-
-        return {
-            "correlation": corr,
-            "preference_strength_mean": float(np.mean(strengths)),
-            "plot": out_path,
-        }
-
-    def verify_initial_preference(self):
-        print("=" * 80)
-        print("[1/3] Verify initial expert preference")
-        print("=" * 80)
-        res = self._collect_preferences()
-
-        mean_pref = res["mean_preference"]
-        for i in range(min(3, len(res["per_client"]))):
-            row = res["per_client"][i]
-            print(f"client {row['client_id']} acc={row['acc']}")
-            print(np.asarray(row["preference"]))
-
-        print("-" * 80)
-        print("mean preference:")
-        print(mean_pref)
-        print(f"initial preference correct: {res['correct_count']}/{res['check_count']}")
-
-        pref_plot = self._plot_preference(mean_pref, "init")
-
-        self.results["init"] = {
-            "mean_preference": mean_pref.tolist(),
-            "correct_count": int(res["correct_count"]),
-            "check_count": int(res["check_count"]),
-            "mean_acc": float(res["mean_acc"]),
-            "plot": pref_plot,
-            "per_client": res["per_client"],
-        }
-
-        return res
-
-    def verify_trained_preference(self):
-        print("\n" + "=" * 80)
-        print("[2/3] Verify trained expert preference")
-        print("=" * 80)
-        res = self._collect_preferences()
-
-        mean_pref = res["mean_preference"]
-        for i in range(min(3, len(res["per_client"]))):
-            row = res["per_client"][i]
-            print(f"client {row['client_id']} acc={row['acc']}")
-            print(np.asarray(row["preference"]))
-
-        print("-" * 80)
-        print("mean preference:")
-        print(mean_pref)
-        print(f"trained preference correct: {res['correct_count']}/{res['check_count']}")
-        print(f"trained mean acc: {res['mean_acc']:.4f}")
-
-        pref_plot = self._plot_preference(mean_pref, "trained")
-        rel = self._analyze_preference_acc_relation(res["all_preferences"], res["all_accs"])
-
-        self.results["trained"] = {
-            "mean_preference": mean_pref.tolist(),
-            "correct_count": int(res["correct_count"]),
-            "check_count": int(res["check_count"]),
-            "mean_acc": float(res["mean_acc"]),
-            "plot": pref_plot,
-            "preference_acc_relation": rel,
-            "per_client": res["per_client"],
-        }
-
-        return res, rel
-
-    def save_results(self, path="expert_preference_results.json"):
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(self.results, f, ensure_ascii=False, indent=2)
-        print(f"\n[3/3] Results saved to {path}")
+def _mean_over_clients(mats):
+    mats = [m for m in mats if m is not None]
+    if not mats:
+        return None
+    return np.mean(np.stack(mats, axis=0), axis=0)
 
 
 def main():
-    set_random_seed(int(getattr(args, "seed", 0)))
+    parser = argparse.ArgumentParser(description="Verify expert preference from existing matrix trace files only.")
+    parser.add_argument("--trace_dir", type=str, required=True)
+    parser.add_argument("--output", type=str, default="expert_preference_results.json")
+    parser.add_argument("--plot_dir", type=str, default="preference_plots")
+    args = parser.parse_args()
 
-    print("Building task flow...")
-    task = TaskFlow(args)
-    server = task.server
+    trace_dir = os.path.abspath(os.path.expanduser(args.trace_dir))
+    if not os.path.isdir(trace_dir):
+        raise FileNotFoundError("trace_dir not found: " + trace_dir)
 
-    verifier = ExpertPreferenceVerifier(args, server)
-    verifier.verify_initial_preference()
+    init_path = _pick_latest(os.path.join(trace_dir, "client_init_*.json"))
+    after_recv_path = _pick_latest(os.path.join(trace_dir, "client_after_receive_round_*.json"))
+    local_path = _pick_latest(os.path.join(trace_dir, "client_local_round_*.json"))
 
-    print("\nStart federated training...")
-    server.run()
+    if local_path is None:
+        raise FileNotFoundError("missing client_local_round_*.json in: " + trace_dir)
 
-    verifier.verify_trained_preference()
-    verifier.save_results("expert_preference_results.json")
+    if init_path is not None:
+        init_payload = _load_json(init_path)
+        init_tag = os.path.basename(init_path)
+    elif after_recv_path is not None:
+        init_payload = _load_json(after_recv_path)
+        init_tag = os.path.basename(after_recv_path)
+    else:
+        raise FileNotFoundError("missing both client_init_*.json and client_after_receive_round_*.json")
 
-    print("\nDone. Generated files:")
-    print("- expert_preference_results.json")
-    print("- preference_plots/init_preference.png")
-    print("- preference_plots/trained_preference.png")
-    print("- preference_plots/preference_vs_acc.png")
+    trained_payload = _load_json(local_path)
+
+    init_map = _collect_client_map(init_payload)
+    trained_map = _collect_client_map(trained_payload)
+    cids = sorted(set(init_map.keys()) & set(trained_map.keys()))
+    if len(cids) <= 0:
+        raise RuntimeError("no overlapping clients between init and trained trace files")
+
+    per_client = []
+    init_router_mats = []
+    trained_router_mats = []
+    init_ability_mats = []
+    trained_ability_mats = []
+    drift_rows = []
+
+    for cid in cids:
+        init_c = init_map[cid]
+        trained_c = trained_map[cid]
+
+        masks, mask_meta = _build_semantic_masks(trained_c)
+
+        init_router, init_router_note = _compute_router_preference(init_c, masks)
+        trained_router, trained_router_note = _compute_router_preference(trained_c, masks)
+
+        init_ability, init_ability_note = _compute_expert_ability(init_c, masks)
+        trained_ability, trained_ability_note = _compute_expert_ability(trained_c, masks)
+
+        init_sig = _safe_array(init_c.get("routing_signature"))
+        trained_sig = _safe_array(trained_c.get("routing_signature"))
+        sig_l2 = None
+        if init_sig is not None and trained_sig is not None and init_sig.shape == trained_sig.shape:
+            sig_l2 = float(np.linalg.norm(init_sig.astype(np.float32) - trained_sig.astype(np.float32)))
+
+        if init_router is not None:
+            init_router_mats.append(init_router)
+        if trained_router is not None:
+            trained_router_mats.append(trained_router)
+        if init_ability is not None:
+            init_ability_mats.append(init_ability)
+        if trained_ability is not None:
+            trained_ability_mats.append(trained_ability)
+
+        per_client.append(
+            {
+                "client_id": int(cid),
+                "semantic_mask_meta": mask_meta,
+                "routing_signature_l2_init_to_trained": sig_l2,
+                "router_preference_init": None if init_router is None else init_router.tolist(),
+                "router_preference_trained": None if trained_router is None else trained_router.tolist(),
+                "expert_ability_init": None if init_ability is None else init_ability.tolist(),
+                "expert_ability_trained": None if trained_ability is None else trained_ability.tolist(),
+                "notes": {
+                    "router_init": init_router_note,
+                    "router_trained": trained_router_note,
+                    "ability_init": init_ability_note,
+                    "ability_trained": trained_ability_note,
+                },
+            }
+        )
+
+        if sig_l2 is not None:
+            drift_rows.append(sig_l2)
+
+    mean_init_router = _mean_over_clients(init_router_mats)
+    mean_trained_router = _mean_over_clients(trained_router_mats)
+    mean_init_ability = _mean_over_clients(init_ability_mats)
+    mean_trained_ability = _mean_over_clients(trained_ability_mats)
+
+    os.makedirs(args.plot_dir, exist_ok=True)
+    _plot_matrix(mean_init_router, "Router Preference (Init)", os.path.join(args.plot_dir, "router_init_preference.png"))
+    _plot_matrix(mean_trained_router, "Router Preference (Trained)", os.path.join(args.plot_dir, "router_trained_preference.png"))
+    _plot_matrix(mean_init_ability, "Expert Ability (Init)", os.path.join(args.plot_dir, "ability_init_preference.png"))
+    _plot_matrix(mean_trained_ability, "Expert Ability (Trained)", os.path.join(args.plot_dir, "ability_trained_preference.png"))
+
+    out = {
+        "meta": {
+            "trace_dir": trace_dir,
+            "init_source": init_tag,
+            "trained_source": os.path.basename(local_path),
+            "num_clients": len(cids),
+        },
+        "summary": {
+            "routing_signature_l2_mean": None if len(drift_rows) == 0 else float(np.mean(np.asarray(drift_rows, dtype=np.float32))),
+            "routing_signature_l2_min": None if len(drift_rows) == 0 else float(np.min(np.asarray(drift_rows, dtype=np.float32))),
+            "routing_signature_l2_max": None if len(drift_rows) == 0 else float(np.max(np.asarray(drift_rows, dtype=np.float32))),
+            "mean_router_preference_init": None if mean_init_router is None else mean_init_router.tolist(),
+            "mean_router_preference_trained": None if mean_trained_router is None else mean_trained_router.tolist(),
+            "mean_expert_ability_init": None if mean_init_ability is None else mean_init_ability.tolist(),
+            "mean_expert_ability_trained": None if mean_trained_ability is None else mean_trained_ability.tolist(),
+        },
+        "per_client": per_client,
+        "plots": {
+            "router_init": os.path.join(args.plot_dir, "router_init_preference.png"),
+            "router_trained": os.path.join(args.plot_dir, "router_trained_preference.png"),
+            "ability_init": os.path.join(args.plot_dir, "ability_init_preference.png"),
+            "ability_trained": os.path.join(args.plot_dir, "ability_trained_preference.png"),
+        },
+    }
+
+    with open(args.output, "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=2)
+
+    print("Trace-based preference verification done.")
+    print("trace_dir : " + trace_dir)
+    print("init_src  : " + init_tag)
+    print("trained   : " + os.path.basename(local_path))
+    print("clients   : " + str(len(cids)))
+    if len(drift_rows) > 0:
+        print("routing_signature_l2_mean : " + format(float(np.mean(np.asarray(drift_rows))), ".6f"))
+    print("saved json: " + os.path.abspath(args.output))
 
 
 if __name__ == "__main__":

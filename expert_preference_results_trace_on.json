@@ -1,0 +1,483 @@
+{
+  "meta": {
+    "trace_dir": "C:\\Users\\ThinkPad\\Desktop\\caseB\\MOE_BASE_GHOST\\datasets\\raw_data\\case_b_eval_cora_private_on_datahet\\matrix_trace_json",
+    "init_source": "client_after_receive_round_001.json",
+    "trained_source": "client_local_round_001.json",
+    "num_clients": 6
+  },
+  "summary": {
+    "routing_signature_l2_mean": 0.39089536666870117,
+    "routing_signature_l2_min": 0.2720501124858856,
+    "routing_signature_l2_max": 0.5131418108940125,
+    "mean_router_preference_init": [
+      [
+        0.25,
+        0.25,
+        0.25,
+        0.25
+      ],
+      [
+        0.25,
+        0.25,
+        0.25,
+        0.25
+      ],
+      [
+        0.25,
+        0.25,
+        0.25,
+        0.25
+      ],
+      [
+        0.2083333283662796,
+        0.2083333283662796,
+        0.2083333283662796,
+        0.2083333283662796
+      ]
+    ],
+    "mean_router_preference_trained": [
+      [
+        0.25,
+        0.25,
+        0.25,
+        0.25
+      ],
+      [
+        0.2083333283662796,
+        0.2083333283662796,
+        0.2083333283662796,
+        0.2083333283662796
+      ],
+      [
+        0.25,
+        0.25,
+        0.25,
+        0.25
+      ],
+      [
+        0.25,
+        0.25,
+        0.25,
+        0.25
+      ]
+    ],
+    "mean_expert_ability_init": null,
+    "mean_expert_ability_trained": null
+  },
+  "per_client": [
+    {
+      "client_id": 0,
+      "semantic_mask_meta": {
+        "reason": "missing_node_homophily",
+        "coverage": 0.0
+      },
+      "routing_signature_l2_init_to_trained": 0.2720501124858856,
+      "router_preference_init": [
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      ],
+      "router_preference_trained": [
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ]
+      ],
+      "expert_ability_init": null,
+      "expert_ability_trained": null,
+      "notes": {
+        "router_init": "signature_only",
+        "router_trained": "signature_only",
+        "ability_init": "missing_expert_ability_fields",
+        "ability_trained": "missing_expert_ability_fields"
+      }
+    },
+    {
+      "client_id": 1,
+      "semantic_mask_meta": {
+        "reason": "missing_node_homophily",
+        "coverage": 0.0
+      },
+      "routing_signature_l2_init_to_trained": 0.4437702000141144,
+      "router_preference_init": [
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ]
+      ],
+      "router_preference_trained": [
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ]
+      ],
+      "expert_ability_init": null,
+      "expert_ability_trained": null,
+      "notes": {
+        "router_init": "signature_only",
+        "router_trained": "signature_only",
+        "ability_init": "missing_expert_ability_fields",
+        "ability_trained": "missing_expert_ability_fields"
+      }
+    },
+    {
+      "client_id": 2,
+      "semantic_mask_meta": {
+        "reason": "missing_node_homophily",
+        "coverage": 0.0
+      },
+      "routing_signature_l2_init_to_trained": 0.2779461443424225,
+      "router_preference_init": [
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ]
+      ],
+      "router_preference_trained": [
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ]
+      ],
+      "expert_ability_init": null,
+      "expert_ability_trained": null,
+      "notes": {
+        "router_init": "signature_only",
+        "router_trained": "signature_only",
+        "ability_init": "missing_expert_ability_fields",
+        "ability_trained": "missing_expert_ability_fields"
+      }
+    },
+    {
+      "client_id": 3,
+      "semantic_mask_meta": {
+        "reason": "missing_node_homophily",
+        "coverage": 0.0
+      },
+      "routing_signature_l2_init_to_trained": 0.5131418108940125,
+      "router_preference_init": [
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ]
+      ],
+      "router_preference_trained": [
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ]
+      ],
+      "expert_ability_init": null,
+      "expert_ability_trained": null,
+      "notes": {
+        "router_init": "signature_only",
+        "router_trained": "signature_only",
+        "ability_init": "missing_expert_ability_fields",
+        "ability_trained": "missing_expert_ability_fields"
+      }
+    },
+    {
+      "client_id": 4,
+      "semantic_mask_meta": {
+        "reason": "missing_node_homophily",
+        "coverage": 0.0
+      },
+      "routing_signature_l2_init_to_trained": 0.4091726839542389,
+      "router_preference_init": [
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ]
+      ],
+      "router_preference_trained": [
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ]
+      ],
+      "expert_ability_init": null,
+      "expert_ability_trained": null,
+      "notes": {
+        "router_init": "signature_only",
+        "router_trained": "signature_only",
+        "ability_init": "missing_expert_ability_fields",
+        "ability_trained": "missing_expert_ability_fields"
+      }
+    },
+    {
+      "client_id": 5,
+      "semantic_mask_meta": {
+        "reason": "missing_node_homophily",
+        "coverage": 0.0
+      },
+      "routing_signature_l2_init_to_trained": 0.42929133772850037,
+      "router_preference_init": [
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ]
+      ],
+      "router_preference_trained": [
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        [
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ]
+      ],
+      "expert_ability_init": null,
+      "expert_ability_trained": null,
+      "notes": {
+        "router_init": "signature_only",
+        "router_trained": "signature_only",
+        "ability_init": "missing_expert_ability_fields",
+        "ability_trained": "missing_expert_ability_fields"
+      }
+    }
+  ],
+  "plots": {
+    "router_init": "preference_plots_trace_on\\router_init_preference.png",
+    "router_trained": "preference_plots_trace_on\\router_trained_preference.png",
+    "ability_init": "preference_plots_trace_on\\ability_init_preference.png",
+    "ability_trained": "preference_plots_trace_on\\ability_trained_preference.png"
+  }
+}
