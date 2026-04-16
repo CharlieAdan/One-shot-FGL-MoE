@@ -780,17 +780,26 @@ class GHOSTClient(BaseClient):
         hidden_dim = self._infer_hidden_dim()
         rank = min(args.expert_rank, hidden_dim)
 
-        # Semantic-basis preset for shared experts (supports any num_shared_experts).
+        # Semantic-basis preset: first 4 pure semantics, remaining experts are mixtures.
         num_semantic_bases = 4
         semantic_gen = torch.Generator(device="cpu")
         semantic_gen.manual_seed(42)
 
-        expert_coeffs = torch.rand(
+        expert_coeffs = torch.zeros(
             (self.num_shared_experts, num_semantic_bases),
-            generator=semantic_gen,
             dtype=torch.float32,
         )
-        expert_coeffs = expert_coeffs / expert_coeffs.sum(dim=1, keepdim=True).clamp_min(1e-8)
+        for i in range(min(self.num_shared_experts, num_semantic_bases)):
+            expert_coeffs[i, i] = 1.0
+
+        if self.num_shared_experts > num_semantic_bases:
+            mixed_coeffs = torch.rand(
+                (self.num_shared_experts - num_semantic_bases, num_semantic_bases),
+                generator=semantic_gen,
+                dtype=torch.float32,
+            )
+            mixed_coeffs = mixed_coeffs / mixed_coeffs.sum(dim=1, keepdim=True).clamp_min(1e-8)
+            expert_coeffs[num_semantic_bases:] = mixed_coeffs
 
         base_projection = torch.randn(
             (num_semantic_bases, hidden_dim),
@@ -800,6 +809,7 @@ class GHOSTClient(BaseClient):
         base_projection = F.normalize(base_projection, p=2, dim=1)
         semantic_vectors = torch.matmul(expert_coeffs, base_projection)
         semantic_vectors = F.normalize(semantic_vectors, p=2, dim=1)
+        self.semantic_anchors = semantic_vectors.clone().to(self.device)
 
         rank_profile = torch.linspace(0.5, 1.0, steps=rank, dtype=torch.float32).unsqueeze(1)
 
@@ -816,7 +826,10 @@ class GHOSTClient(BaseClient):
                 down_init = rank_profile.to(self.device) * semantic_vec.unsqueeze(0)
                 expert.down.weight.data.copy_(down_init * 0.01)
                 nn.init.normal_(expert.up.weight, mean=0.0, std=0.01)
-                expert.bias.data.zero_()
+                if expert_idx < num_semantic_bases:
+                    expert.bias.data.fill_(0.1)
+                else:
+                    expert.bias.data.fill_(0.05)
             self.shared_experts.append(expert)
 
         if self.private_expert_enabled:
