@@ -61,7 +61,7 @@ def _dump_json(path, payload):
         json.dump(_to_jsonable(payload), f, ensure_ascii=False, indent=2)
 
 
-# GHOST算法的核心组件  包括轻量级专家  专家路由器  全局专家库  以及GHOSTServer和GHOSTClient的实现
+# One-shot FGL MoE的核心组件  包括轻量级专家  专家路由器  全局专家库  以及OneShotFGLMoEServer和OneShotFGLMoEClient的实现
 # 这里是一个轻量专家模块
 class LightweightExpert(nn.Module):
     """Lightweight delta head (low-rank adapter style)."""
@@ -317,13 +317,13 @@ class GlobalExpertBank:
         self._finalize_routing_prior(routing_items)
 
 
-class GHOSTServer(BaseServer):
+class OneShotFGLMoEServer(BaseServer):
     """
     Mixture of Relational Experts for one-shot FGL.
     """
 
     def __init__(self, args, clients, model, data, logger):
-        super(GHOSTServer, self).__init__(args, clients, model, data, logger)
+        super(OneShotFGLMoEServer, self).__init__(args, clients, model, data, logger)
         self.args = args
         self.device = torch.device(
             "cuda:" + str(args.device_id) if torch.cuda.is_available() else "cpu"
@@ -664,7 +664,7 @@ class GHOSTServer(BaseServer):
             client_reports.append(result_with_id)
 
         if len(client_accs) == 0:
-            return super(GHOSTServer, self).global_evaluate()
+            return super(OneShotFGLMoEServer, self).global_evaluate()
 
         mean_loss = float(sum(client_losses) / len(client_losses))
         mean_acc = float(sum(client_accs) / len(client_accs))
@@ -710,9 +710,9 @@ class GHOSTServer(BaseServer):
                 )
 
 
-class GHOSTClient(BaseClient):
+class OneShotFGLMoEClient(BaseClient):
     def __init__(self, args, model, data):
-        super(GHOSTClient, self).__init__(args, model, data)
+        super(OneShotFGLMoEClient, self).__init__(args, model, data)
         self.args = args
         self.device = torch.device(
             "cuda:" + str(args.device_id) if torch.cuda.is_available() else "cpu"
@@ -892,7 +892,8 @@ class GHOSTClient(BaseClient):
         nmf_x = emb_for_semantic[train_mask_sem].detach().cpu().float().numpy()
         nmf_x = nmf_x - nmf_x.min(axis=0, keepdims=True) + 1e-6
         from sklearn.decomposition import NMF
-        nmf = NMF(n_components=4, init="nndsvd", random_state=42, max_iter=500)
+        nmf_components = max(1, min(4, int(nmf_x.shape[0]), int(nmf_x.shape[1])))
+        nmf = NMF(n_components=nmf_components, init="nndsvd", random_state=42, max_iter=500)
         nmf_w = nmf.fit_transform(nmf_x)
         base_projection = torch.tensor(nmf.components_, dtype=torch.float32)
         sem_signal = torch.stack(
@@ -902,9 +903,9 @@ class GHOSTClient(BaseClient):
         nmf_w_t = torch.tensor(nmf_w, dtype=torch.float32)
         used = set()
         reorder = []
-        for sem_idx in range(4):
+        for sem_idx in range(nmf_components):
             best_idx, best_score = -1, -1e9
-            for comp_idx in range(4):
+            for comp_idx in range(nmf_components):
                 if comp_idx in used:
                     continue
                 s = F.cosine_similarity(sem_signal[:, sem_idx], nmf_w_t[:, comp_idx], dim=0).item()
@@ -912,10 +913,20 @@ class GHOSTClient(BaseClient):
                     best_idx, best_score = comp_idx, s
             reorder.append(best_idx)
             used.add(best_idx)
-        base_projection = base_projection[reorder]
+        if len(reorder) > 0:
+            base_projection = base_projection[reorder]
         nmf_all_x = emb_for_semantic.detach().cpu().float().numpy()
         nmf_all_x = nmf_all_x - nmf_x.min(axis=0, keepdims=True) + 1e-6
-        nmf_node_soft = torch.tensor(nmf.transform(nmf_all_x), dtype=torch.float32)[:, reorder]
+        nmf_node_soft = torch.tensor(nmf.transform(nmf_all_x), dtype=torch.float32)
+        if len(reorder) > 0:
+            nmf_node_soft = nmf_node_soft[:, reorder]
+        if nmf_components < 4:
+            pad_dim = 4 - nmf_components
+            pad_basis = torch.randn((pad_dim, base_projection.shape[1]), generator=semantic_gen, dtype=torch.float32)
+            pad_basis = F.normalize(pad_basis, p=2, dim=1)
+            base_projection = torch.cat([base_projection, pad_basis], dim=0)
+            pad_soft = torch.full((nmf_node_soft.shape[0], pad_dim), 1e-3, dtype=torch.float32)
+            nmf_node_soft = torch.cat([nmf_node_soft, pad_soft], dim=1)
         nmf_node_soft = nmf_node_soft / nmf_node_soft.sum(dim=1, keepdim=True).clamp_min(1e-8)
         self.nmf_semantic_soft = nmf_node_soft.to(self.device)
         base_projection = F.normalize(base_projection, p=2, dim=1)
@@ -1314,7 +1325,7 @@ class GHOSTClient(BaseClient):
 
     def train(self):
         # 1) Shared encoder update (keeps compatibility with original backbone optimization)
-        base_loss = super(GHOSTClient, self).train()
+        base_loss = super(OneShotFGLMoEClient, self).train()
         # backbone的训练逻辑沿用原始框架
 
         # 2) MoE experts/router update

@@ -31,7 +31,6 @@ class TaskFlow:
             + args.dataset
             + "-"
             + args.fed_algorithm
-            + "-MOE"
         )
         self.logger = DefaultLogger(exp_name, args.logs_dir)
         self.server = self._build_pipeline()

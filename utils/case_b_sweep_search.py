@@ -63,7 +63,7 @@ def main():
     parser.add_argument("--case_eval_dir", type=str, default="datasets/raw_data/case_b_eval")
     parser.add_argument("--archive_dir", type=str, default="logs/case_b_sweep")
     parser.add_argument("--dataset", type=str, default="texas")
-    parser.add_argument("--fed_algorithm", type=str, default="GHOST")
+    parser.add_argument("--fed_algorithm", type=str, default="OneShotFGL_MoE")
     parser.add_argument("--num_rounds", type=int, default=1)
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()

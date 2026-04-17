@@ -55,13 +55,13 @@ parser.add_argument("--cl_sample_rate", type=float, default=1.0)
 # 全局模型统一评估
 parser.add_argument("--evaluation_mode", type=str, default="global")
 # 算法名称
-parser.add_argument("--fed_algorithm", type=str, default="GHOST")
+parser.add_argument("--fed_algorithm", type=str, default="OneShotFGL_MoE")
 # 神经网络类型
 parser.add_argument("--model", type=str, default="GCN")
 parser.add_argument("--hidden_dim", type=int, default=128)
 parser.add_argument("--num_layers", type=int, default=2)
 parser.add_argument("--dropout", type=float, default=0.3)
-# feature-loss  正则缩放  这三个独特属于GHOST的超参数  其他算法不需要设置
+# feature-loss  正则缩放  这三个独特属于One-shot FGL MoE的超参数  其他算法不需要设置
 parser.add_argument("--f_scale", type=float, default=1)
 parser.add_argument("--r_scale", type=float, default=1e-11)
 parser.add_argument("--n_scale", type=float, default=1e-11)
@@ -113,7 +113,7 @@ parser.add_argument("--noise_dim", type=int, default=64)
 parser.add_argument("--M", type=int, default=3)
 # 生成器训练轮数
 parser.add_argument("--T_G", type=int, default=5)
-# GHOST的损失函数中各项的权重  这四个超参数也独特属于GHOST算法
+# One-shot FGL MoE的损失函数中各项的权重  这四个超参数也独特属于One-shot FGL MoE算法
 parser.add_argument("--lambda_d", type=float, default=0.05)
 parser.add_argument("--lambda_f", type=float, default=0.1)
 parser.add_argument("--lambda_r", type=float, default=1)

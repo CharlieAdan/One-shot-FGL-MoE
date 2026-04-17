@@ -92,7 +92,7 @@ def main():
             args.python,
             "main.py",
             "--dataset", args.dataset,
-            "--fed_algorithm", "GHOST",
+            "--fed_algorithm", "OneShotFGL_MoE",
             "--num_rounds", "1",
             "--seed", str(args.seed),
             "--plot_client_label_hist", "0",
